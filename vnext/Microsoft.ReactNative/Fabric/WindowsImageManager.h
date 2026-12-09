@@ -6,6 +6,9 @@
 #include <react/renderer/imagemanager/ImageRequest.h>
 #include <react/renderer/imagemanager/ImageRequestParams.h>
 
+#include <optional>
+#include <utility>
+
 #include <Fabric/Composition/UriImageManager.h>
 #include <ReactContext.h>
 #include <Utils/ImageUtils.h>
@@ -24,10 +27,14 @@ struct WindowsImageManager {
   facebook::react::ImageRequest requestImage(
       const facebook::react::ImageSource &imageSource,
       facebook::react::SurfaceId surfaceId,
-      const facebook::react::ImageRequestParams & /* imageRequestParams */,
+      const facebook::react::ImageRequestParams &imageRequestParams,
       facebook::react::Tag /* tag */) const;
 
  private:
+  facebook::react::ImageRequest requestImage(
+      const facebook::react::ImageSource &imageSource,
+      winrt::Windows::Foundation::Size displayPixelSize) const;
+
   winrt::Windows::Foundation::IAsyncOperation<winrt::Microsoft::ReactNative::Composition::ImageResponse>
   GetImageRandomAccessStreamAsync(
       ReactImageSource source,
@@ -45,6 +52,13 @@ struct WicDecoderOrError {
   winrt::com_ptr<IStream> stream;
   std::shared_ptr<facebook::react::ImageErrorInfo> errorInfo;
 };
+
+// The size to decode a width x height image at for a view of displayPixelSize physical pixels, or
+// nullopt to keep the image's own size.
+std::optional<std::pair<uint32_t, uint32_t>> downscaledImageSize(
+    uint32_t width,
+    uint32_t height,
+    winrt::Windows::Foundation::Size displayPixelSize) noexcept;
 
 WicDecoderOrError wicDecoderFromStream(const winrt::Windows::Storage::Streams::IRandomAccessStream &stream) noexcept;
 

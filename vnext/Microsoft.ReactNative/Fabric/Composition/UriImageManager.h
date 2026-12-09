@@ -47,6 +47,10 @@ struct ImageResponseOrImageErrorInfo {
 struct ImageResponse : ImageResponseT<ImageResponse /*, IResolveImage*/> {
   ImageResponse() noexcept = default;
   virtual ImageResponseOrImageErrorInfo ResolveImage();
+
+  // The view's size in physical pixels, set by WindowsImageManager before ResolveImage. A still
+  // image much larger than it is decoded at about this size. Zero keeps the image's own size.
+  winrt::Windows::Foundation::Size m_displayPixelSize{0, 0};
 };
 
 struct ImageFailedResponse : ImageFailedResponseT<ImageFailedResponse, ImageResponse /*, IResolveImage*/> {

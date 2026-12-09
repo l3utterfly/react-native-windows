@@ -45,6 +45,28 @@ WindowsImageManager::WindowsImageManager(winrt::Microsoft::ReactNative::ReactCon
   }
 }
 
+// Decoding every image at its own size costs 4 bytes per pixel twice over (the WIC bitmap and the
+// view's drawing surface), whatever size it is drawn at: a 1024x1536 avatar in a 22 DIP row held
+// about 12 MB. The smaller size still covers the view, so every resizeMode but 'none' draws the same
+// picture ('none' is drawn unscaled, and here becomes 'cover'). An image is left alone unless that
+// drops at least a third of its pixels.
+std::optional<std::pair<uint32_t, uint32_t>> downscaledImageSize(
+    uint32_t width,
+    uint32_t height,
+    winrt::Windows::Foundation::Size displayPixelSize) noexcept {
+  constexpr float maxFactor = 0.8f;
+  if (width == 0 || height == 0 || !(displayPixelSize.Width >= 1) || !(displayPixelSize.Height >= 1)) {
+    return std::nullopt;
+  }
+  auto factor = std::max(displayPixelSize.Width / width, displayPixelSize.Height / height);
+  if (factor > maxFactor) {
+    return std::nullopt;
+  }
+  return std::pair{
+      std::max(1u, static_cast<uint32_t>(std::ceil(width * factor))),
+      std::max(1u, static_cast<uint32_t>(std::ceil(height * factor)))};
+}
+
 WicDecoderOrError wicDecoderFromStream(const winrt::Windows::Storage::Streams::IRandomAccessStream &stream) noexcept {
   WicDecoderOrError result;
   try {
@@ -191,7 +213,13 @@ WindowsImageManager::GetImageRandomAccessStreamAsync(
 
 facebook::react::ImageRequest WindowsImageManager::requestImage(
     const facebook::react::ImageSource &imageSource,
-    facebook::react::SurfaceId surfaceId) const {
+    facebook::react::SurfaceId /* surfaceId */) const {
+  return requestImage(imageSource, winrt::Windows::Foundation::Size{0, 0});
+}
+
+facebook::react::ImageRequest WindowsImageManager::requestImage(
+    const facebook::react::ImageSource &imageSource,
+    winrt::Windows::Foundation::Size displayPixelSize) const {
   auto imageRequest = facebook::react::ImageRequest(imageSource, nullptr, {});
 
   auto weakObserverCoordinator = (std::weak_ptr<const facebook::react::ImageResponseObserverCoordinator>)
@@ -222,7 +250,7 @@ facebook::react::ImageRequest WindowsImageManager::requestImage(
     imageResponseTask = GetImageRandomAccessStreamAsync(source, progressCallback);
   }
 
-  imageResponseTask.Completed([weakObserverCoordinator](auto asyncOp, auto status) {
+  imageResponseTask.Completed([weakObserverCoordinator, displayPixelSize](auto asyncOp, auto status) {
     auto observerCoordinator = weakObserverCoordinator.lock();
     if (!observerCoordinator) {
       return;
@@ -233,6 +261,7 @@ facebook::react::ImageRequest WindowsImageManager::requestImage(
         auto imageResponse = asyncOp.GetResults();
         auto selfImageResponse =
             winrt::get_self<winrt::Microsoft::ReactNative::Composition::implementation::ImageResponse>(imageResponse);
+        selfImageResponse->m_displayPixelSize = displayPixelSize;
         auto imageResultOrError = selfImageResponse->ResolveImage();
         if (imageResultOrError.image) {
           observerCoordinator->nativeImageResponseComplete(
@@ -262,9 +291,18 @@ facebook::react::ImageRequest WindowsImageManager::requestImage(
 facebook::react::ImageRequest WindowsImageManager::requestImage(
     const facebook::react::ImageSource &imageSource,
     facebook::react::SurfaceId surfaceId,
-    const facebook::react::ImageRequestParams & /* imageRequestParams */,
+    const facebook::react::ImageRequestParams &imageRequestParams,
     facebook::react::Tag /* tag */) const {
-  return requestImage(imageSource, surfaceId);
+  // ImageShadowNode sets the source's size and scale to the view's layout, and requests the image
+  // again when they change. A blur is measured in the image's own pixels, so a blurred image keeps
+  // its size.
+  winrt::Windows::Foundation::Size displayPixelSize{0, 0};
+  if (imageRequestParams.blurRadius <= 0) {
+    displayPixelSize = {
+        static_cast<float>(imageSource.size.width * imageSource.scale),
+        static_cast<float>(imageSource.size.height * imageSource.scale)};
+  }
+  return requestImage(imageSource, displayPixelSize);
 }
 
 } // namespace Microsoft::ReactNative
@@ -315,10 +353,22 @@ ImageResponseOrImageErrorInfo StreamImageResponse::ResolveImage() {
         0.0f,
         WICBitmapPaletteTypeMedianCut));
 
+    // Scaled after the conversion, so transparent edges are averaged with premultiplied alpha.
+    winrt::com_ptr<IWICBitmapSource> bitmapSource = converter;
+    UINT width = 0, height = 0;
+    winrt::check_hresult(decodedFrame->GetSize(&width, &height));
+    if (auto size = ::Microsoft::ReactNative::downscaledImageSize(width, height, m_displayPixelSize)) {
+      winrt::com_ptr<IWICBitmapScaler> scaler;
+      winrt::check_hresult(imagingFactory->CreateBitmapScaler(scaler.put()));
+      winrt::check_hresult(
+          scaler->Initialize(converter.get(), size->first, size->second, WICBitmapInterpolationModeFant));
+      bitmapSource = scaler;
+    }
+
     imageOrError.image =
         std::make_shared<winrt::Microsoft::ReactNative::Composition::implementation::ImageResponseImage>();
     winrt::check_hresult(imagingFactory->CreateBitmapFromSource(
-        converter.get(), WICBitmapCacheOnLoad, imageOrError.image->m_wicbmp.put()));
+        bitmapSource.get(), WICBitmapCacheOnLoad, imageOrError.image->m_wicbmp.put()));
   } catch (winrt::hresult_error const &ex) {
     imageOrError.errorInfo = std::make_shared<facebook::react::ImageErrorInfo>();
     imageOrError.errorInfo->error = ::Microsoft::ReactNative::FormatHResultError(winrt::hresult_error(ex));
