@@ -112,6 +112,9 @@ struct WindowsTextInputComponentView
       const facebook::react::SharedColor &foregroundColor) noexcept;
   bool ShouldSubmit(
       const winrt::Microsoft::ReactNative::Composition::Input::CharacterReceivedRoutedEventArgs &args) noexcept;
+  // [Layla] Whether Enter with these modifiers submits. Shared by the key-down (which must keep the
+  // submitting Enter away from RichEdit) and the character event (which emits onSubmitEditing).
+  bool IsSubmitEnter(bool shiftDown, bool ctrlDown, bool altDown, bool metaDown) const noexcept;
   void InternalFinalize() noexcept;
   void UpdatePropertyBits() noexcept;
 
@@ -147,6 +150,8 @@ struct WindowsTextInputComponentView
   bool m_hasFocus{false};
   bool m_clearTextOnSubmit{false};
   bool m_multiline{false};
+  // [Layla] Set when JS claimed the last key, so its character is not typed.
+  bool m_dropClaimedKeyCharacter{false};
   LONG m_contentVerticalOffsetPx{0}; // Used to center single line text within the client rect
   bool m_recalculateContentVerticalOffset{true};
   POINT m_contentOffsetPx{0, 0};

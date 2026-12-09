@@ -18,7 +18,9 @@
 #include <winrt/Microsoft.UI.Input.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.h>
+#include <algorithm>
 #include <mutex>
+#include <tuple>
 #include "../Composition.Input.h"
 #include "../CompositionHelpers.h"
 #include "../RootComponentView.h"
@@ -75,6 +77,72 @@ WindowsTextInputComponentView::DrawBlock::~DrawBlock() {
 }
 
 // 	Msftedit.dll vs "Riched20.dll"?
+
+// [Layla] Whether a paste would bring an image (or files copied in File Explorer) and no text. RichEdit
+// has nothing to insert for that, so the paste keys go to JS instead (see OnKeyDown), where the app
+// can attach the image. The formats are checked without opening the clipboard.
+static bool IsNonTextPaste() noexcept {
+  if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+    return false;
+  }
+  static const UINT pngFormat = RegisterClipboardFormatW(L"PNG");
+  return IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_BITMAP) ||
+      (pngFormat && IsClipboardFormatAvailable(pngFormat)) || IsClipboardFormatAvailable(CF_HDROP);
+}
+
+// [Layla] Ctrl+V or Shift+Insert, the keys RichEdit pastes on.
+// [Layla] Shift, Ctrl, Alt and Windows-key state, as both key and character events report it.
+template <typename TKeyboardSource>
+static std::tuple<bool, bool, bool, bool> ReadModifiers(const TKeyboardSource &source) noexcept {
+  const auto isDown = [&source](winrt::Windows::System::VirtualKey key) {
+    return (source.GetKeyState(key) & winrt::Microsoft::UI::Input::VirtualKeyStates::Down) ==
+        winrt::Microsoft::UI::Input::VirtualKeyStates::Down;
+  };
+  return {
+      isDown(winrt::Windows::System::VirtualKey::Shift),
+      isDown(winrt::Windows::System::VirtualKey::Control),
+      isDown(winrt::Windows::System::VirtualKey::Menu),
+      isDown(winrt::Windows::System::VirtualKey::LeftWindows) ||
+          isDown(winrt::Windows::System::VirtualKey::RightWindows)};
+}
+
+// Defined in CompositionViewComponentView.cpp.
+std::string CodeFromVirtualKey(
+    const winrt::Microsoft::ReactNative::Composition::Input::KeyboardSource &source,
+    winrt::Windows::System::VirtualKey virtualKey);
+
+// [Layla] Whether a capturing-phase keyDownEvents entry (handledEventPhase 1) claims this key, with
+// exactly these modifiers, for JS. Such keys skip RichEdit; see OnKeyDown.
+static bool IsKeyClaimedByJs(
+    const facebook::react::WindowsTextInputProps &props,
+    const winrt::Microsoft::ReactNative::Composition::Input::KeyRoutedEventArgs &args) noexcept {
+  if (props.keyDownEvents.empty()) {
+    return false;
+  }
+  const auto code = CodeFromVirtualKey(args.KeyboardSource(), args.Key());
+  const auto [shiftDown, ctrlDown, altDown, metaDown] = ReadModifiers(args.KeyboardSource());
+  for (const auto &key : props.keyDownEvents) {
+    if (key.handledEventPhase == facebook::react::HandledEventPhase::Capturing && key.code == code &&
+        key.shiftKey == shiftDown && key.ctrlKey == ctrlDown && key.altKey == altDown && key.metaKey == metaDown) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool IsPasteKey(const winrt::Microsoft::ReactNative::Composition::Input::KeyRoutedEventArgs &args) noexcept {
+  const auto source = args.KeyboardSource();
+  const auto isDown = [&source](winrt::Windows::System::VirtualKey key) {
+    return (source.GetKeyState(key) & winrt::Microsoft::UI::Input::VirtualKeyStates::Down) ==
+        winrt::Microsoft::UI::Input::VirtualKeyStates::Down;
+  };
+  const bool ctrl = isDown(winrt::Windows::System::VirtualKey::Control);
+  const bool shift = isDown(winrt::Windows::System::VirtualKey::Shift);
+  const bool alt = isDown(winrt::Windows::System::VirtualKey::Menu);
+  return !alt &&
+      ((args.Key() == winrt::Windows::System::VirtualKey::V && ctrl && !shift) ||
+       (args.Key() == winrt::Windows::System::VirtualKey::Insert && shift && !ctrl));
+}
 
 static std::once_flag g_richEditLoadedFlag;
 static HINSTANCE g_hInstRichEdit = nullptr;
@@ -918,6 +986,41 @@ void WindowsTextInputComponentView::OnPointerWheelChanged(
 }
 void WindowsTextInputComponentView::OnKeyDown(
     const winrt::Microsoft::ReactNative::Composition::Input::KeyRoutedEventArgs &args) noexcept {
+  m_dropClaimedKeyCharacter = false;
+
+  // [Layla] RichEdit marks the keys it uses (arrows, Enter, ...) handled, and ViewComponentView only
+  // raises JS onKeyDown for unhandled keys, so JS could not take them, e.g. to move through an
+  // autocomplete list. A key a capturing keyDownEvents entry claims now goes to JS instead of
+  // RichEdit: onKeyDown is raised while the key is still unhandled, then it is marked handled so it
+  // stops there (Tab does not move focus). The character it would type is dropped.
+  if (IsKeyClaimedByJs(windowsTextInputProps(), args)) {
+    Super::OnKeyDown(args);
+    args.Handled(true);
+    m_dropClaimedKeyCharacter = true;
+    return;
+  }
+
+  // [Layla] A paste with no text on the clipboard but an image is left to JS: RichEdit does not see the
+  // key, so the event stays unhandled and reaches onKeyDown, where the app reads the image itself.
+  // Otherwise RichEdit marks the key handled and JS never hears of the paste.
+  if (windowsTextInputProps().editable && IsPasteKey(args) && IsNonTextPaste()) {
+    Super::OnKeyDown(args);
+    return;
+  }
+
+  // [Layla] RichEdit inserts the paragraph break on the Enter key-down, before the '\r' character
+  // that submits (OnCharacterReceived) arrives. So an Enter that submits never reaches RichEdit;
+  // otherwise every submitted message carried the newline that Enter had just typed. It is still
+  // marked handled, as RichEdit used to mark it.
+  if (args.Key() == winrt::Windows::System::VirtualKey::Enter) {
+    const auto [shiftDown, ctrlDown, altDown, metaDown] = ReadModifiers(args.KeyboardSource());
+    if (IsSubmitEnter(shiftDown, ctrlDown, altDown, metaDown)) {
+      args.Handled(true);
+      Super::OnKeyDown(args);
+      return;
+    }
+  }
+
   // Do not forward tab keys into the TextInput, since we want that to do the tab loop instead.  This aligns with
   // WinUI behavior We do forward Ctrl+Tab to the textinput.
   if (args.Key() != winrt::Windows::System::VirtualKey::Tab ||
@@ -973,50 +1076,48 @@ void WindowsTextInputComponentView::OnKeyUp(
   Super::OnKeyUp(args);
 }
 
+bool WindowsTextInputComponentView::IsSubmitEnter(
+    bool shiftDown,
+    bool ctrlDown,
+    bool altDown,
+    bool metaDown) const noexcept {
+  if (m_submitKeyEvents.size() == 0) {
+    // If no 'submitKeyEvents' are supplied, use the default behavior for single-line TextInput
+    return !m_multiline;
+  }
+  // If 'submitKeyEvents' are supplied, use them to determine whether to emit onSubmitEditing' for either
+  // single-line or multi-line TextInput
+  auto submitKeyEvent = m_submitKeyEvents.at(0);
+  return (submitKeyEvent.shiftKey && shiftDown) || (submitKeyEvent.ctrlKey && ctrlDown) ||
+      (submitKeyEvent.altKey && altDown) || (submitKeyEvent.metaKey && metaDown) ||
+      (!submitKeyEvent.shiftKey && !submitKeyEvent.ctrlKey && !submitKeyEvent.altKey && !submitKeyEvent.metaKey &&
+       !shiftDown && !ctrlDown && !altDown && !metaDown);
+}
+
 bool WindowsTextInputComponentView::ShouldSubmit(
     const winrt::Microsoft::ReactNative::Composition::Input::CharacterReceivedRoutedEventArgs &args) noexcept {
-  bool shouldSubmit = true;
-
-  if (shouldSubmit) {
-    if (!m_multiline && m_submitKeyEvents.size() == 0) {
-      // If no 'submitKeyEvents' are supplied, use the default behavior for single-line TextInput
-      shouldSubmit = args.KeyCode() == '\r';
-    } else if (m_submitKeyEvents.size() > 0) {
-      auto submitKeyEvent = m_submitKeyEvents.at(0);
-      // If 'submitKeyEvents' are supplied, use them to determine whether to emit onSubmitEditing' for either
-      // single-line or multi-line TextInput
-      if (args.KeyCode() == '\r') {
-        bool shiftDown = (args.KeyboardSource().GetKeyState(winrt::Windows::System::VirtualKey::Shift) &
-                          winrt::Microsoft::UI::Input::VirtualKeyStates::Down) ==
-            winrt::Microsoft::UI::Input::VirtualKeyStates::Down;
-        bool ctrlDown = (args.KeyboardSource().GetKeyState(winrt::Windows::System::VirtualKey::Control) &
-                         winrt::Microsoft::UI::Input::VirtualKeyStates::Down) ==
-            winrt::Microsoft::UI::Input::VirtualKeyStates::Down;
-        bool altDown = (args.KeyboardSource().GetKeyState(winrt::Windows::System::VirtualKey::Menu) &
-                        winrt::Microsoft::UI::Input::VirtualKeyStates::Down) ==
-            winrt::Microsoft::UI::Input::VirtualKeyStates::Down;
-        bool metaDown = (args.KeyboardSource().GetKeyState(winrt::Windows::System::VirtualKey::LeftWindows) &
-                         winrt::Microsoft::UI::Input::VirtualKeyStates::Down) ==
-                winrt::Microsoft::UI::Input::VirtualKeyStates::Down ||
-            (args.KeyboardSource().GetKeyState(winrt::Windows::System::VirtualKey::RightWindows) &
-             winrt::Microsoft::UI::Input::VirtualKeyStates::Down) ==
-                winrt::Microsoft::UI::Input::VirtualKeyStates::Down;
-        return (submitKeyEvent.shiftKey && shiftDown) || (submitKeyEvent.ctrlKey && ctrlDown) ||
-            (submitKeyEvent.altKey && altDown) || (submitKeyEvent.metaKey && metaDown) ||
-            (!submitKeyEvent.shiftKey && !submitKeyEvent.ctrlKey && !submitKeyEvent.altKey && !submitKeyEvent.metaKey &&
-             !shiftDown && !ctrlDown && !altDown && !metaDown);
-      } else {
-        shouldSubmit = false;
-      }
-    } else {
-      shouldSubmit = false;
-    }
+  if (args.KeyCode() != '\r') {
+    return false;
   }
-  return shouldSubmit;
+  const auto [shiftDown, ctrlDown, altDown, metaDown] = ReadModifiers(args.KeyboardSource());
+  return IsSubmitEnter(shiftDown, ctrlDown, altDown, metaDown);
 }
 
 void WindowsTextInputComponentView::OnCharacterReceived(
     const winrt::Microsoft::ReactNative::Composition::Input::CharacterReceivedRoutedEventArgs &args) noexcept {
+  // [Layla] The character of a key JS claimed in OnKeyDown, e.g. the '\r' after a claimed Enter.
+  if (m_dropClaimedKeyCharacter) {
+    m_dropClaimedKeyCharacter = false;
+    args.Handled(true);
+    return;
+  }
+
+  // [Layla] The Ctrl+V character (0x16) that follows a paste OnKeyDown left to JS: RichEdit pastes on
+  // the key, not the character, so it has nothing to do here, and onKeyPress has no use for it.
+  if (args.KeyCode() == 0x16 && IsNonTextPaste()) {
+    return;
+  }
+
   // Do not forward tab keys into the TextInput, since we want that to do the tab loop instead.  This aligns with
   // WinUI behavior We do forward Ctrl+Tab to the textinput.
   if ((args.KeyCode() == '\t') &&
