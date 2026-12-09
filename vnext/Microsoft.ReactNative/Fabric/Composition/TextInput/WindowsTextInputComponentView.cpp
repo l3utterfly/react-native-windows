@@ -1370,7 +1370,7 @@ std::pair<float, float> WindowsTextInputComponentView::GetContentSize() const no
     return {0.0f, 0.0f};
 
   // Use the layout width as the constraint (always multiline)
-  float availableWidth = m_layoutMetrics.frame.size.width;
+  float availableWidth = m_layoutMetrics.getContentFrame().size.width;
   float scale = m_layoutMetrics.pointScaleFactor;
   float dpi = m_layoutMetrics.pointScaleFactor * GetDpiForSystem();
   constexpr float HIMETRIC_PER_INCH = 2540.0f;
