@@ -6,6 +6,7 @@
 
 #include <winrt/Windows.Storage.h>
 #include <csignal>
+#include <filesystem>
 
 #include <WerApi.h>
 
@@ -20,6 +21,7 @@ namespace Mso::React {
 static LPTOP_LEVEL_EXCEPTION_FILTER g_previousExceptionFilter = nullptr;
 static _crt_signal_t g_previousSignalHandler = SIG_ERR;
 static std::wstring g_logFileName;
+static bool g_fileRegisteredWithWER{false};
 static bool g_WERExceptionFilterWasCalled{false}; // Prevent recursion in the custom handler
 
 /*static*/ std::atomic_uint CrashManager::_regCount{0};
@@ -37,7 +39,7 @@ extern "C" LONG WINAPI CustomWERExceptionFilter(LPEXCEPTION_POINTERS const excep
     return EXCEPTION_EXECUTE_HANDLER;
   }
 
-  return g_previousExceptionFilter(exceptionPointers);
+  return g_previousExceptionFilter ? g_previousExceptionFilter(exceptionPointers) : EXCEPTION_CONTINUE_SEARCH;
 }
 
 void __cdecl on_sigabrt(int signum) {
@@ -45,15 +47,29 @@ void __cdecl on_sigabrt(int signum) {
   signal(signum, SIG_DFL);
 }
 
+static std::wstring CrashDetailsPath() {
+  const auto filename = L"ReactNativeCrashDetails_" + std::to_wstring(GetCurrentProcessId()) + L".txt";
+  std::error_code error;
+  try {
+    const auto cache = winrt::Windows::Storage::ApplicationData::Current().LocalCacheFolder().Path();
+    const auto logs = std::filesystem::path{cache.c_str()} / L"logs";
+    std::filesystem::create_directories(logs, error);
+    if (!error) {
+      return (logs / filename).wstring();
+    }
+  } catch (winrt::hresult_error const &) {
+    // Unpackaged hosts may not have an ApplicationData cache.
+  }
+
+  const auto temp = std::filesystem::temp_directory_path(error);
+  return error ? std::wstring{} : (temp / filename).wstring();
+}
+
 void InternalRegisterCustomHandler() noexcept {
-  // Do this now because by the time we catch the exception we may be in OOM
-  wchar_t currentDirectory[MAX_PATH]{};
-  VerifyElseCrash(!!GetTempPath(MAX_PATH, currentDirectory));
-  g_logFileName = currentDirectory;
-
-  g_logFileName += L"ReactNativeCrashDetails_" + std::to_wstring(GetCurrentProcessId()) + L".txt";
-
-  VerifySucceededElseCrash(::WerRegisterFile(g_logFileName.c_str(), WerRegFileTypeOther, WER_FILE_ANONYMOUS_DATA));
+  // Resolve the path while the runtime is healthy. Local reports also work if WER declines the attachment.
+  g_logFileName = CrashDetailsPath();
+  g_fileRegisteredWithWER = !g_logFileName.empty() &&
+      SUCCEEDED(::WerRegisterFile(g_logFileName.c_str(), WerRegFileTypeOther, WER_FILE_ANONYMOUS_DATA));
 
   g_previousExceptionFilter = ::SetUnhandledExceptionFilter(CustomWERExceptionFilter);
 
@@ -61,12 +77,13 @@ void InternalRegisterCustomHandler() noexcept {
 }
 
 void InternalUnregisterCustomHandler() noexcept {
-  VerifySucceededElseCrash(::WerUnregisterFile(g_logFileName.c_str()));
-
-  if (g_previousExceptionFilter) {
-    ::SetUnhandledExceptionFilter(g_previousExceptionFilter);
-    g_previousExceptionFilter = nullptr;
+  if (g_fileRegisteredWithWER) {
+    ::WerUnregisterFile(g_logFileName.c_str());
+    g_fileRegisteredWithWER = false;
   }
+
+  ::SetUnhandledExceptionFilter(g_previousExceptionFilter);
+  g_previousExceptionFilter = nullptr;
 
   if (g_previousSignalHandler != SIG_ERR) {
     signal(SIGABRT, g_previousSignalHandler);
@@ -74,6 +91,9 @@ void InternalUnregisterCustomHandler() noexcept {
 }
 
 /*static*/ void CrashManager::OnUnhandledException() noexcept {
+  if (g_logFileName.empty()) {
+    return;
+  }
   FILE *f{nullptr};
   auto err = _wfopen_s(&f, g_logFileName.c_str(), L"w");
   if (err == 0) {
