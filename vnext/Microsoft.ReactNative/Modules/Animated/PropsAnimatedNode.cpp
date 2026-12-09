@@ -172,7 +172,8 @@ void PropsAnimatedNode::StartAnimations() {
 
         StartAnimation(view, m_centerPointAnimation);
       }
-    } else {
+    } else if (m_connectedViewTag != s_connectedViewTagUnset) {
+      // [Layla] Only a connected node has a view to wait for. A disconnected one would be retried for ever.
       if (const auto manager = m_manager.lock()) {
         manager->AddDelayedPropsNode(Tag(), m_context);
       }

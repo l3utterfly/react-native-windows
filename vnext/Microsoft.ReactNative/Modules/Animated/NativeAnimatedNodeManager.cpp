@@ -24,6 +24,8 @@
 #include "FacadeType.h"
 
 #include <Windows.Foundation.h>
+#include <algorithm>
+#include <chrono>
 #include <queue>
 
 #include <Fabric/Composition/CompositionContextHelper.h>
@@ -33,6 +35,17 @@ namespace Microsoft::ReactNative {
 
 NativeAnimatedNodeManager::NativeAnimatedNodeManager(winrt::Microsoft::ReactNative::ReactContext const &reactContext)
     : m_context(reactContext) {}
+
+NativeAnimatedNodeManager::~NativeAnimatedNodeManager() {
+  // [Layla] The retry timer's handler holds this object by raw pointer.
+  m_delayedPropsAlive->store(false);
+  if (m_delayedPropsTimer) {
+    try {
+      m_delayedPropsTimer.Stop();
+    } catch (...) {
+    }
+  }
+}
 
 const winrt::Microsoft::ReactNative::ReactContext &NativeAnimatedNodeManager::ReactContext() const noexcept {
   return m_context;
@@ -438,11 +451,59 @@ void NativeAnimatedNodeManager::ProcessDelayedPropsNodes() {
   // the props to change into a local and clear the member before we begin.
   const auto delayedPropsNodes = m_delayedPropsNodes;
   m_delayedPropsNodes.clear();
+  m_delayedPropsRetryPending = false;
+  m_processingDelayedPropsNodes = true;
   for (const auto tag : delayedPropsNodes) {
     if (m_propsNodes.count(tag) > 0) {
       m_propsNodes.at(tag)->StartAnimations();
     }
   }
+  m_processingDelayedPropsNodes = false;
+
+  // [Layla] Nodes whose view is still missing are back in the queue. A view that is only late arrives with one of the
+  // next batches, so the first passes follow each other directly. After that the view is gone for now (Fabric unmounts
+  // a `display: 'none'` subtree while its components stay mounted), and passes posted back to back would never let the
+  // UI thread reach its input messages: the app looked frozen. Those nodes are checked on a slow timer until their view
+  // is back or they are disconnected or dropped.
+  if (m_delayedPropsNodes.empty()) {
+    m_delayedPropsFailedPasses = 0;
+    return;
+  }
+  ++m_delayedPropsFailedPasses;
+  ScheduleDelayedPropsRetry();
+}
+
+void NativeAnimatedNodeManager::ScheduleDelayedPropsRetry() {
+  if (m_delayedPropsRetryPending) {
+    return;
+  }
+  m_delayedPropsRetryPending = true;
+  m_delayedPropsRetryOnTimer = false;
+
+  if (m_delayedPropsFailedPasses < s_delayedPropsImmediatePasses) {
+    winrt::Microsoft::ReactNative::implementation::ReactCoreInjection::PostToUIBatchingQueue(
+        m_context.Handle(), [this]() { ProcessDelayedPropsNodes(); });
+    return;
+  }
+
+  if (!m_delayedPropsTimer) {
+    const auto queue = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread();
+    if (!queue) {
+      // No timer on this thread: leave the nodes queued. The next node that is delayed starts a pass for all of them.
+      m_delayedPropsRetryPending = false;
+      return;
+    }
+    m_delayedPropsTimer = queue.CreateTimer();
+    m_delayedPropsTimer.IsRepeating(false);
+    m_delayedPropsTimer.Interval(std::chrono::milliseconds(250));
+    m_delayedPropsTimer.Tick([this, alive = m_delayedPropsAlive](auto const & /*sender*/, auto const & /*args*/) {
+      if (alive->load()) {
+        ProcessDelayedPropsNodes();
+      }
+    });
+  }
+  m_delayedPropsRetryOnTimer = true;
+  m_delayedPropsTimer.Start();
 }
 
 void NativeAnimatedNodeManager::AddDelayedPropsNode(
@@ -451,11 +512,21 @@ void NativeAnimatedNodeManager::AddDelayedPropsNode(
 #if DEBUG
   assert(m_propsNodes.at(propsNodeTag)->UseComposition());
 #endif
-  m_delayedPropsNodes.push_back(propsNodeTag);
-  if (m_delayedPropsNodes.size() <= 1) {
-    winrt::Microsoft::ReactNative::implementation::ReactCoreInjection::PostToUIBatchingQueue(
-        m_context.Handle(), [this]() { ProcessDelayedPropsNodes(); });
+  if (std::find(m_delayedPropsNodes.begin(), m_delayedPropsNodes.end(), propsNodeTag) == m_delayedPropsNodes.end()) {
+    m_delayedPropsNodes.push_back(propsNodeTag);
   }
+  // [Layla] A node put back by the pass that is running is scheduled by that pass; see ProcessDelayedPropsNodes.
+  if (m_processingDelayedPropsNodes) {
+    return;
+  }
+  // A newly delayed node: its view is usually only a batch away, so it gets direct passes again, even while older
+  // nodes wait on the timer.
+  m_delayedPropsFailedPasses = 0;
+  if (m_delayedPropsRetryPending && m_delayedPropsRetryOnTimer) {
+    m_delayedPropsTimer.Stop();
+    m_delayedPropsRetryPending = false;
+  }
+  ScheduleDelayedPropsRetry();
 }
 
 AnimatedNode *NativeAnimatedNodeManager::GetAnimatedNode(int64_t tag) {
