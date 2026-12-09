@@ -1242,6 +1242,13 @@ void ViewComponentView::MountChildComponentView(
       }
     }
 
+    // [Layla] The background visual is the bottom child of Visual(). Without counting it, a child
+    // mounted after the background exists lands one slot too low: under its previous sibling, or,
+    // at index 0, under the background itself.
+    if (m_backgroundVisual && !m_childrenContainer && !(m_builder && m_builder->VisualToMountChildrenIntoHandler())) {
+      visualIndex += 1;
+    }
+
     VisualToMountChildrenInto().InsertAt(compositionChild->OuterVisual(), visualIndex);
   } else {
     m_hasNonVisualChildren = true;
