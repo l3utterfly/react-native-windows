@@ -84,8 +84,17 @@ void RootComponentView::SetFocusedComponent(
     const winrt::Microsoft::ReactNative::ComponentView &value,
     winrt::Microsoft::ReactNative::FocusNavigationDirection direction,
     winrt::Microsoft::ReactNative::FocusState focusState) noexcept {
-  if (m_focusedComponent == value)
+  if (m_focusedComponent == value) {
+    // Another island (a WebView2, a XAML control) can take keyboard focus without this root
+    // hearing about it, so the component keeps its React focus and caret while keys go elsewhere.
+    // Focusing it again (a click, or focus() from JS) must still pull keyboard focus back here.
+    if (value) {
+      if (auto rootView = m_wkRootView.get()) {
+        winrt::get_self<winrt::Microsoft::ReactNative::implementation::ReactNativeIsland>(rootView)->TrySetFocus();
+      }
+    }
     return;
+  }
 
   if (m_focusedComponent) {
     auto args = winrt::make<winrt::Microsoft::ReactNative::implementation::LostFocusEventArgs>(m_focusedComponent);

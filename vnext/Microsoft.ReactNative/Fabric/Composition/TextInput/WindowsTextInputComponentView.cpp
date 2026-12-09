@@ -794,6 +794,18 @@ void WindowsTextInputComponentView::OnPointerPressed(
   LPARAM lParam = 0;
   WPARAM wParam = 0;
 
+  // RichEdit only asks for focus (TxSetFocus) when it thinks it lacks it. If another island took
+  // the keyboard while this input kept React focus, a click must still reclaim it; refocusing
+  // the focused component pulls keyboard focus back to the island (RootComponentView).
+  if (m_hasFocus) {
+    if (auto root = rootComponentView()) {
+      root->TrySetFocusedComponent(
+          *get_strong(),
+          winrt::Microsoft::ReactNative::FocusNavigationDirection::None,
+          winrt::Microsoft::ReactNative::FocusState::Pointer);
+    }
+  }
+
   auto pp = args.GetCurrentPoint(-1); // TODO use local coords?
   auto position = pp.Position();
   POINT ptContainer = {
