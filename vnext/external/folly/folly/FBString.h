@@ -399,9 +399,9 @@ class fbstring_core {
     if /* constexpr */ (kIsLittleEndian) {
       // We can save a couple instructions, because the category is
       // small iff the last char, as unsigned, is <= maxSmallSize.
-      typedef typename std::make_unsigned<Char>::type UChar;
+      typedef typename std::make_unsigned<Char>::type UnsignedChar; // [Layla] "UChar" hides ICU's global typedef (C4459)
       auto maybeSmallSize = size_t(maxSmallSize) -
-          size_t(static_cast<UChar>(small_[maxSmallSize]));
+          size_t(static_cast<UnsignedChar>(small_[maxSmallSize]));
       // With this syntax, GCC and Clang generate a CMOV instead of a branch.
       ret =
           (static_cast<ptrdiff_t>(maybeSmallSize) >= 0) ? maybeSmallSize : ret;

@@ -298,7 +298,7 @@ FOLLY_ALWAYS_INLINE size_t to_ascii_with_route(char (&out)[N], uint64_t v) {
   return to_ascii_with_table<Base, Alphabet>(out, v);
 }
 
-size_t to_ascii_size_route<10>(uint64_t v);
+template size_t to_ascii_size_route<10>(uint64_t v); // [Layla] explicit instantiation needs "template" (C2768)
 
 
 template to_ascii_array<8, to_ascii_alphabet_lower>::data_type_ const
