@@ -1133,7 +1133,8 @@ void WindowsTextInputComponentView::OnCharacterReceived(
       auto emitter = std::static_pointer_cast<const facebook::react::WindowsTextInputEventEmitter>(m_eventEmitter);
       facebook::react::WindowsTextInputEventEmitter::OnSubmitEditing onSubmitEditingArgs;
       onSubmitEditingArgs.text = GetTextFromRichEdit();
-      onSubmitEditingArgs.eventCount = ++m_nativeEventCount;
+      // Only text changes advance the counter that JS acknowledges in onChange.
+      onSubmitEditingArgs.eventCount = m_nativeEventCount;
       emitter->onSubmitEditing(onSubmitEditingArgs);
     }
 
@@ -1219,7 +1220,8 @@ void WindowsTextInputComponentView::onLostFocus(
     facebook::react::WindowsTextInputEventEmitter::OnEndEditing onEndEditingArgs;
 
     // Set event arguments
-    onEndEditingArgs.eventCount = ++m_nativeEventCount;
+    // Advancing this on blur would make the next JS text update look stale.
+    onEndEditingArgs.eventCount = m_nativeEventCount;
     onEndEditingArgs.text = GetTextFromRichEdit();
 
     // Emit the event
