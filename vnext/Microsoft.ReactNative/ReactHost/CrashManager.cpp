@@ -45,6 +45,12 @@ extern "C" LONG WINAPI CustomWERExceptionFilter(LPEXCEPTION_POINTERS const excep
 void __cdecl on_sigabrt(int signum) {
   CustomWERExceptionFilter(nullptr);
   signal(signum, SIG_DFL);
+  // The SIGABRT action is process-wide: pass the signal on so a handler the host installed before
+  // ours (Layla's native crash log) also reports it. abort() carries on once the handlers return.
+  const auto previous = g_previousSignalHandler;
+  if (previous != SIG_DFL && previous != SIG_IGN && previous != SIG_ERR && previous != nullptr) {
+    previous(signum);
+  }
 }
 
 static std::wstring CrashDetailsPath() {
@@ -58,7 +64,19 @@ static std::wstring CrashDetailsPath() {
       return (logs / filename).wstring();
     }
   } catch (winrt::hresult_error const &) {
-    // Unpackaged hosts may not have an ApplicationData cache.
+    // Unpackaged hosts have no ApplicationData. Layla then keeps the package's folders under
+    // %LOCALAPPDATA%\<executable name>\ (windows/README.md, "Data folders without a package").
+    wchar_t localAppData[MAX_PATH]{};
+    wchar_t executable[MAX_PATH]{};
+    const auto length = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+    if (length > 0 && length < MAX_PATH && GetModuleFileNameW(nullptr, executable, MAX_PATH) != 0) {
+      const auto logs = std::filesystem::path{localAppData} / std::filesystem::path{executable}.stem() /
+          L"LocalCache" / L"logs";
+      std::filesystem::create_directories(logs, error);
+      if (!error) {
+        return (logs / filename).wstring();
+      }
+    }
   }
 
   const auto temp = std::filesystem::temp_directory_path(error);
