@@ -1038,9 +1038,14 @@ void CompositionEventHandler::UpdateActiveTouch(
   activeTouch.touch.screenPoint.y = ptScaled.y;
   activeTouch.touch.offsetPoint.x = ptLocal.x;
   activeTouch.touch.offsetPoint.y = ptLocal.y;
+  // Seconds, as Touch::timestamp documents (the event payload multiplies by 1000), counted from
+  // m_touchTimeOrigin plus one. The field is a 32-bit float: epoch milliseconds only changed
+  // every 2^17 ms (~131 s) in it, so every event of a gesture carried the same timestamp and JS
+  // that tells moves apart by time (PanResponder) followed the first move of a drag and dropped
+  // the rest. Counted from the gesture's start, the value stays exact to under a millisecond for
+  // over an hour. It starts at one because PanResponder treats zero as "nothing handled yet".
   activeTouch.touch.timestamp = static_cast<facebook::react::Float>(
-      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
-          .count());
+      1.0 + std::chrono::duration<double>(std::chrono::steady_clock::now() - m_touchTimeOrigin).count());
   activeTouch.touch.force = 0;
   // activeTouch.touch.isBarrelButton = false;
   // activeTouch.touch.shiftKey = false;
@@ -1426,6 +1431,12 @@ void CompositionEventHandler::onPointerPressed(
     // into m_activeTouches would block future presses with the same pointer ID.
     if (!activeTouch.eventEmitter) {
       return;
+    }
+
+    // Restart the touch clock between gestures so timestamps keep their float precision. Not
+    // while another touch is down: its timestamps must keep increasing.
+    if (m_activeTouches.empty()) {
+      m_touchTimeOrigin = std::chrono::steady_clock::now();
     }
 
     UpdateActiveTouch(activeTouch, ptScaled, ptLocal);

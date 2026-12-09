@@ -12,6 +12,7 @@
 #include <react/renderer/components/view/TouchEventEmitter.h>
 #include <winrt/Microsoft.ReactNative.h>
 #include <winrt/Windows.Devices.Input.h>
+#include <chrono>
 #include <optional>
 #include <set>
 #include <unordered_set>
@@ -151,7 +152,8 @@ class CompositionEventHandler : public std::enable_shared_from_this<CompositionE
   static facebook::react::PointerEvent CreatePointerEventFromActiveTouch(
       const ActiveTouch &activeTouch,
       TouchEventType eventType) noexcept;
-  static void
+  // Not static: the timestamp it writes counts from m_touchTimeOrigin.
+  void
   UpdateActiveTouch(ActiveTouch &activeTouch, facebook::react::Point ptScaled, facebook::react::Point ptLocal) noexcept;
 
   void DispatchSynthesizedTouchCancelForActiveTouch(
@@ -179,6 +181,9 @@ class CompositionEventHandler : public std::enable_shared_from_this<CompositionE
 
   std::map<PointerId, ActiveTouch> m_activeTouches; // iOS is map of touch event args to ActiveTouch..?
   int m_touchId = 0; // cycling base used by AllocateTouchIdentifier
+  // Touch timestamps count from here. Touch::timestamp is a 32-bit float, so it is kept small:
+  // the origin moves to "now" whenever a press starts with no other touch active.
+  std::chrono::steady_clock::time_point m_touchTimeOrigin{std::chrono::steady_clock::now()};
 
   std::map<PointerId, std::vector<ReactTaggedView>> m_currentlyHoveredViewsPerPointer;
   winrt::weak_ref<winrt::Microsoft::ReactNative::ReactNativeIsland> m_wkRootView;
