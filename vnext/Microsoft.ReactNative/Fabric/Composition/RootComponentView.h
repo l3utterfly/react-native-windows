@@ -43,6 +43,8 @@ struct RootComponentView : RootComponentViewT<RootComponentView, ViewComponentVi
   bool TryMoveFocus(bool next, winrt::Microsoft::ReactNative::FocusState focusState) noexcept;
 
   RootComponentView *rootComponentView() const noexcept override;
+  // [Layla] A portal's content root that is not shown anywhere yet: neither in an island nor attached to a host view.
+  bool IsUnplacedPortalRoot() const noexcept;
 
   winrt::Windows::Foundation::Point ConvertScreenToLocal(winrt::Windows::Foundation::Point pt) noexcept;
   winrt::Windows::Foundation::Point ConvertLocalToScreen(winrt::Windows::Foundation::Point pt) noexcept;

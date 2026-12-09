@@ -119,6 +119,12 @@ namespace Microsoft.ReactNative.Composition
   DOC_STRING("Used to implement UI that is hosted outside the main UI tree, such as modal.")
   runtimeclass PortalComponentView : Microsoft.ReactNative.ComponentView {
     RootComponentView ContentRoot { get; };
+
+    // [Layla]
+    DOC_STRING("Mounts the content root as a child of a view in the portal's own island, instead of showing it in an island created with ReactNativeIsland.CreatePortal. The content is then drawn, hit tested, focused and exposed to UI Automation as part of that view. The host view must have no React children.")
+    void AttachContentRoot(ViewComponentView host, UInt32 index);
+    DOC_STRING("Undoes AttachContentRoot.")
+    void DetachContentRoot();
   };
 
   [experimental]

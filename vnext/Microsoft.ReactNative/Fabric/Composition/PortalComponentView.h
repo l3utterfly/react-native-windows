@@ -27,6 +27,12 @@ struct PortalComponentView
 
   winrt::Microsoft::ReactNative::Composition::RootComponentView ContentRoot() const noexcept;
 
+  // [Layla] The content root as a child of a view in the portal's own island (see RootComponentView::rootComponentView).
+  void AttachContentRoot(
+      const winrt::Microsoft::ReactNative::Composition::ViewComponentView &host,
+      uint32_t index) noexcept;
+  void DetachContentRoot() noexcept;
+
   void MountChildComponentView(
       const winrt::Microsoft::ReactNative::ComponentView &childComponentView,
       uint32_t index) noexcept override;
@@ -47,6 +53,7 @@ struct PortalComponentView
 
  private:
   winrt::com_ptr<winrt::Microsoft::ReactNative::Composition::implementation::RootComponentView> m_rootComponentView;
+  winrt::weak_ref<winrt::Microsoft::ReactNative::ComponentView> m_wkContentHost{nullptr};
 };
 
 } // namespace winrt::Microsoft::ReactNative::Composition::implementation

@@ -265,8 +265,15 @@ winrt::Microsoft::ReactNative::Composition::implementation::RootComponentView *C
     return m_rootView;
 
   if (m_parent) {
-    m_rootView =
+    auto rootView =
         winrt::get_self<winrt::Microsoft::ReactNative::implementation::ComponentView>(m_parent)->rootComponentView();
+    // [Layla] A portal's content is mounted into its content root before that root is placed. If the root is later
+    // attached to a host view (PortalComponentView::AttachContentRoot), the host's root is this view's root, so the
+    // unplaced answer must not be remembered.
+    if (rootView && rootView->IsUnplacedPortalRoot()) {
+      return rootView;
+    }
+    m_rootView = rootView;
   }
 
   return m_rootView;

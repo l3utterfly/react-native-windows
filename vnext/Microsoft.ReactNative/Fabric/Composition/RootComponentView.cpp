@@ -60,7 +60,17 @@ winrt::Microsoft::ReactNative::ComponentView RootComponentView::Create(
 }
 
 RootComponentView *RootComponentView::rootComponentView() const noexcept {
+  // [Layla] A portal's content root attached to a host view (PortalComponentView::AttachContentRoot) is an ordinary
+  // view of the host's tree. Focus, the theme, the island and the UIA fragment root all belong to the host's root.
+  if (m_parent) {
+    return winrt::get_self<winrt::Microsoft::ReactNative::implementation::ComponentView>(m_parent)
+        ->rootComponentView();
+  }
   return const_cast<RootComponentView *>(this);
+}
+
+bool RootComponentView::IsUnplacedPortalRoot() const noexcept {
+  return m_wkPortal && !m_parent && !m_wkRootView.get();
 }
 
 void RootComponentView::updateLayoutMetrics(
@@ -310,6 +320,10 @@ winrt::Microsoft::ReactNative::Composition::PortalComponentView RootComponentVie
 }
 
 facebook::react::Point RootComponentView::getClientOffset() const noexcept {
+  // [Layla] Attached to a host view: the content starts where the host does, not at the island's origin.
+  if (m_parent) {
+    return base_type::getClientOffset();
+  }
   return {};
 }
 
