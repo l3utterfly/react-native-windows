@@ -1570,19 +1570,46 @@ std::string WindowsTextInputComponentView::GetTextFromRichEdit() const noexcept 
   if (!m_textServices)
     return {};
 
-  BSTR bstr;
-  winrt::check_hresult(m_textServices->TxGetText(&bstr));
-  auto str = BstrToStdString(bstr);
+  // [Layla] In password mode EM_GETTEXTEX returns the password characters, not the text, so a
+  // secureTextEntry field would report "•••" to JS. TxGetText returns the real text. Secure inputs
+  // are single-line, so its trailing '\r' can only be RichEdit's final paragraph mark.
+  if (windowsTextInputProps().secureTextEntry) {
+    BSTR bstr = nullptr;
+    winrt::check_hresult(m_textServices->TxGetText(&bstr));
+    auto str = BstrToStdString(bstr);
+    SysFreeString(bstr);
+    if (!str.empty() && str.back() == '\0')
+      str.pop_back();
+    if (!str.empty() && str.back() == '\r')
+      str.pop_back();
+    return str;
+  }
 
-  // JS gets confused by the \r\0 ending
-  if (str.size() > 0 && *(str.end() - 1) == '\0') {
-    str.pop_back();
-  }
-  if (str.size() > 0 && *(str.end() - 1) == '\r') {
-    str.pop_back();
-  }
-  SysFreeString(bstr);
-  return str;
+  // [Layla] EM_GETTEXTEX returns exactly the typed text. TxGetText's trailing '\r' is only sometimes
+  // RichEdit's final paragraph mark, so popping it unconditionally dropped a newline typed at the end
+  // (Ctrl+Enter or Shift+Enter): JS never saw it, the box measured one line short, and the next JS
+  // text update erased it from RichEdit as well.
+  LRESULT length = 0;
+  GETTEXTLENGTHEX gtl{GTL_NUMCHARS | GTL_PRECISE, 1200};
+  winrt::check_hresult(
+      m_textServices->TxSendMessage(EM_GETTEXTLENGTHEX, reinterpret_cast<WPARAM>(&gtl), 0, &length));
+  if (length <= 0)
+    return {};
+
+  std::wstring text(static_cast<size_t>(length) + 1, L'\0');
+  GETTEXTEX gt{};
+  gt.cb = static_cast<DWORD>(text.size() * sizeof(wchar_t));
+  gt.flags = GT_DEFAULT;
+  gt.codepage = 1200;
+  LRESULT copied = 0;
+  winrt::check_hresult(m_textServices->TxSendMessage(
+      EM_GETTEXTEX, reinterpret_cast<WPARAM>(&gt), reinterpret_cast<LPARAM>(text.data()), &copied));
+  text.resize(static_cast<size_t>(copied));
+
+  // RichEdit separates paragraphs with '\r'; JS (and Android/iOS) use '\n'. Both are one character,
+  // so selection offsets are unchanged, and RichEdit turns '\n' back into '\r' when JS sets the text.
+  std::replace(text.begin(), text.end(), L'\r', L'\n');
+  return ::Microsoft::Common::Unicode::Utf16ToUtf8(text.data(), text.size());
 }
 
 void WindowsTextInputComponentView::FinalizeUpdates(
