@@ -335,12 +335,13 @@ struct CompTextHost : public winrt::implements<CompTextHost, ITextHost> {
   BOOL TxScreenToClient(LPPOINT lppt) override {
     if (!m_outer)
       return false;
-    winrt::Windows::Foundation::Point pt{static_cast<float>(lppt->x), static_cast<float>(lppt->y)};
-    pt.X -= m_outer->m_contentOffsetPx.x;
-    pt.Y -= m_outer->m_contentOffsetPx.y;
-    auto localpt = m_outer->ScreenToLocal(pt);
-    lppt->x = static_cast<LONG>(localpt.X);
-    lppt->y = static_cast<LONG>(localpt.Y);
+    // RichEdit's client space is root-relative physical pixels (see TxGetClientRect), padding
+    // included. ScreenToLocal returns root-relative DIPs.
+    const float scale = m_outer->m_layoutMetrics.pointScaleFactor;
+    auto localpt =
+        m_outer->ScreenToLocal(winrt::Windows::Foundation::Point{static_cast<float>(lppt->x), static_cast<float>(lppt->y)});
+    lppt->x = static_cast<LONG>(std::lround(localpt.X * scale));
+    lppt->y = static_cast<LONG>(std::lround(localpt.Y * scale));
     return true;
   }
 
@@ -348,15 +349,19 @@ struct CompTextHost : public winrt::implements<CompTextHost, ITextHost> {
   BOOL TxClientToScreen(LPPOINT lppt) override {
     if (!m_outer)
       return false;
-    winrt::Windows::Foundation::Point pt{static_cast<float>(lppt->x), static_cast<float>(lppt->y)};
-
     if (!m_outer->m_parent) {
       return false;
     }
 
-    auto screenpt = m_outer->LocalToScreen(pt);
-    lppt->x = static_cast<LONG>(screenpt.X) + m_outer->m_contentOffsetPx.x;
-    lppt->y = static_cast<LONG>(screenpt.Y) + m_outer->m_contentOffsetPx.y;
+    // The point is in RichEdit's client space: root-relative physical pixels, padding included.
+    // LocalToScreen takes root-relative DIPs and applies the display scale itself. Passing pixels
+    // doubled the caret's offset from the window at 200%, which put the IME candidate window at
+    // the screen edge.
+    const float scale = m_outer->m_layoutMetrics.pointScaleFactor;
+    auto screenpt = m_outer->LocalToScreen(
+        winrt::Windows::Foundation::Point{static_cast<float>(lppt->x) / scale, static_cast<float>(lppt->y) / scale});
+    lppt->x = static_cast<LONG>(std::lround(screenpt.X));
+    lppt->y = static_cast<LONG>(std::lround(screenpt.Y));
     return true;
   }
 
@@ -1264,6 +1269,21 @@ void WindowsTextInputComponentView::onGotFocus(
       m_textServices->TxSendMessage(EM_SETSEL, static_cast<WPARAM>(0), static_cast<WPARAM>(-1), &res);
     }
   }
+}
+
+// [Layla] Keyboard focus left the island and came back (another island or a WebView2 took it)
+// while this input kept React focus, so onLostFocus/onGotFocus never ran. RichEdit still thinks
+// it is focused, but Text Services Framework dropped its document when the other window took
+// focus: an IME then composes in its own floating window at the screen corner, not inline.
+// RichEdit ignores WM_SETFOCUS while it believes it has focus, so it gets the pair. JS sees no
+// blur or focus.
+void WindowsTextInputComponentView::onHostFocusRestored() noexcept {
+  if (!m_hasFocus || !m_textServices)
+    return;
+  LRESULT lresult;
+  DrawBlock db(*this);
+  m_textServices->TxSendMessage(WM_KILLFOCUS, 0, 0, &lresult);
+  m_textServices->TxSendMessage(WM_SETFOCUS, 0, 0, &lresult);
 }
 
 std::string WindowsTextInputComponentView::DefaultControlType() const noexcept {

@@ -128,6 +128,8 @@ struct ComponentView
   virtual void onGettingFocus(const winrt::Microsoft::ReactNative::GettingFocusEventArgs &args) noexcept;
   virtual void onLostFocus(const winrt::Microsoft::ReactNative::Composition::Input::RoutedEventArgs &args) noexcept;
   virtual void onGotFocus(const winrt::Microsoft::ReactNative::Composition::Input::RoutedEventArgs &args) noexcept;
+  // [Layla] The island got keyboard focus back while this component kept React focus.
+  virtual void onHostFocusRestored() noexcept;
   virtual void onMounted() noexcept;
   bool isMounted() const noexcept;
   virtual void onUnmounted() noexcept;

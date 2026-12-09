@@ -386,6 +386,8 @@ void ComponentView::onLostFocus(
   }
 }
 
+void ComponentView::onHostFocusRestored() noexcept {}
+
 void ComponentView::onGotFocus(
     const winrt::Microsoft::ReactNative::Composition::Input::RoutedEventArgs &args) noexcept {
   m_gotFocusEvent(*this, args);

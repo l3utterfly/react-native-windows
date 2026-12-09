@@ -951,6 +951,13 @@ winrt::Microsoft::UI::Content::ContentIsland ReactNativeIsland::Island() {
                       winrt::weak_ref<winrt::Microsoft::ReactNative::implementation::ReactNativeIsland>>{
                       std::in_place, weakThis});
             }
+            // [Layla] The focused component kept React focus while another window had the keyboard.
+            if (auto rootView = pThis->GetComponentView()) {
+              if (auto focused = rootView->GetFocusedComponent()) {
+                winrt::get_self<winrt::Microsoft::ReactNative::implementation::ComponentView>(focused)
+                    ->onHostFocusRestored();
+              }
+            }
           }
         });
 
