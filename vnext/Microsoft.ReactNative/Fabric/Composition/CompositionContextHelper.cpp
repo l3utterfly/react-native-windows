@@ -2193,6 +2193,22 @@ struct CompContext : winrt::implements<
     return m_d3dDevice;
   }
 
+  // CreateDrawingSurface throws E_INVALIDARG for a side larger than the device's
+  // maximum texture dimension (16384 px at feature level 11+). Every caller
+  // creates surfaces from noexcept code, so a tall view - a long Text inside a
+  // ScrollView - terminated the app. Clamp instead: content past the limit is
+  // not drawn, which is better than a crash.
+  winrt::Windows::Foundation::Size ClampSurfaceSize(winrt::Windows::Foundation::Size size) noexcept {
+    if (!m_maxSurfaceDimension) {
+      const auto featureLevel = D3DDevice() ? D3DDevice()->GetFeatureLevel() : D3D_FEATURE_LEVEL_9_1;
+      m_maxSurfaceDimension = featureLevel >= D3D_FEATURE_LEVEL_11_0 ? 16384.0f
+          : featureLevel >= D3D_FEATURE_LEVEL_10_0                   ? 8192.0f
+          : featureLevel >= D3D_FEATURE_LEVEL_9_3                    ? 4096.0f
+                                                                     : 2048.0f;
+    }
+    return {std::min(size.Width, m_maxSurfaceDimension), std::min(size.Height, m_maxSurfaceDimension)};
+  }
+
   winrt::com_ptr<ID2D1Device> D2DDevice() noexcept {
     if (!m_d2dDevice) {
       winrt::com_ptr<IDXGIDevice> dxgiDevice;
@@ -2240,6 +2256,7 @@ struct CompContext : winrt::implements<
   winrt::com_ptr<ID3D11Device> m_d3dDevice;
   winrt::com_ptr<ID2D1Device> m_d2dDevice;
   typename TTypeRedirects::CompositionGraphicsDevice m_compositionGraphicsDevice{nullptr};
+  float m_maxSurfaceDimension{0};
 };
 
 winrt::Microsoft::ReactNative::Composition::Experimental::ISpriteVisual
@@ -2278,7 +2295,8 @@ CompContext<WindowsTypeRedirects>::CreateDrawingSurfaceBrush(
     winrt::Windows::Graphics::DirectX::DirectXPixelFormat pixelFormat,
     winrt::Windows::Graphics::DirectX::DirectXAlphaMode alphaMode) noexcept {
   return winrt::make<Composition::Experimental::WindowsCompDrawingSurfaceBrush>(
-      m_compositor, CompositionGraphicsDevice().CreateDrawingSurface(surfaceSize, pixelFormat, alphaMode));
+      m_compositor,
+      CompositionGraphicsDevice().CreateDrawingSurface(ClampSurfaceSize(surfaceSize), pixelFormat, alphaMode));
 }
 
 winrt::Microsoft::ReactNative::Composition::Experimental::ICaretVisual
@@ -2350,7 +2368,7 @@ CompContext<MicrosoftTypeRedirects>::CreateDrawingSurfaceBrush(
   return winrt::make<Composition::Experimental::MicrosoftCompDrawingSurfaceBrush>(
       m_compositor,
       CompositionGraphicsDevice().CreateDrawingSurface(
-          surfaceSize,
+          ClampSurfaceSize(surfaceSize),
           static_cast<winrt::Microsoft::Graphics::DirectX::DirectXPixelFormat>(pixelFormat),
           static_cast<winrt::Microsoft::Graphics::DirectX::DirectXAlphaMode>(alphaMode)));
 }
