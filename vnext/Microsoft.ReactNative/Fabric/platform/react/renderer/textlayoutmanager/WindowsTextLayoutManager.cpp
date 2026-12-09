@@ -100,6 +100,10 @@ void WindowsTextLayoutManager::GetTextLayout(
       (std::isnan(outerFragment.textAttributes.fontSize)
            ? facebook::react::TextAttributes::defaultTextAttributes().fontSize
            : outerFragment.textAttributes.fontSize);
+  // The Windows text size setting (Accessibility > Text size) applied to this paragraph. The line
+  // height below is scaled by it too, as on iOS and Android: scaling the font alone leaves larger
+  // glyphs on the unscaled line pitch, so lines crowd each other.
+  float textScaleMultiplier = 1.0f;
   if (outerFragment.textAttributes.allowFontScaling.value_or(true) &&
       !std::isnan(outerFragment.textAttributes.fontSizeMultiplier)) {
     float maxFontSizeMultiplierText = cDefaultMaxFontSizeMultiplier;
@@ -107,9 +111,10 @@ void WindowsTextLayoutManager::GetTextLayout(
         (!std::isnan(outerFragment.textAttributes.maxFontSizeMultiplier)
              ? outerFragment.textAttributes.maxFontSizeMultiplier
              : cDefaultMaxFontSizeMultiplier);
-    fontSizeText *= (maxFontSizeMultiplierText >= 1.0f)
+    textScaleMultiplier = (maxFontSizeMultiplierText >= 1.0f)
         ? std::min(maxFontSizeMultiplierText, outerFragment.textAttributes.fontSizeMultiplier)
         : outerFragment.textAttributes.fontSizeMultiplier;
+    fontSizeText *= textScaleMultiplier;
   }
 
   winrt::check_hresult(Microsoft::ReactNative::DWriteFactory()->CreateTextFormat(
@@ -126,9 +131,10 @@ void WindowsTextLayoutManager::GetTextLayout(
       spTextFormat.put()));
 
   if (!isnan(outerFragment.textAttributes.lineHeight)) {
+    const float lineHeight = outerFragment.textAttributes.lineHeight * textScaleMultiplier;
     winrt::check_hresult(spTextFormat->SetLineSpacing(
         DWRITE_LINE_SPACING_METHOD_UNIFORM,
-        outerFragment.textAttributes.lineHeight,
+        lineHeight,
         // Recommended ratio of baseline to lineSpacing is 80%
         // https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-idwritetextformat-getlinespacing
         // It is possible we need to load full font metrics to calculate a better baseline value.
@@ -136,7 +142,7 @@ void WindowsTextLayoutManager::GetTextLayout(
         // DWRITE_FONT_METRICS method available from the GetMetrics method of IDWriteFont or IDWriteFontFace. For normal
         // behavior, you'd set lineSpacing to the sum of ascent, descent and lineGap (adjusted for the em size, of
         // course), and baseline to the ascent value.
-        outerFragment.textAttributes.lineHeight * 0.8f));
+        lineHeight * 0.8f));
   }
 
   // Set reading direction (RTL/LTR) based on baseWritingDirection
