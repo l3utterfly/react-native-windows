@@ -6,6 +6,7 @@
 #include "WindowsImageManager.h"
 
 #include <CppRuntimeOptions.h>
+#include <Fabric/Composition/AnimatedImage.h>
 #include <Fabric/Composition/CompositionContextHelper.h>
 #include <Fabric/Composition/ImageResponseImage.h>
 #include <Fabric/Composition/UriImageManager.h>
@@ -44,32 +45,42 @@ WindowsImageManager::WindowsImageManager(winrt::Microsoft::ReactNative::ReactCon
   }
 }
 
+WicDecoderOrError wicDecoderFromStream(const winrt::Windows::Storage::Streams::IRandomAccessStream &stream) noexcept {
+  WicDecoderOrError result;
+  try {
+    winrt::check_hresult(WICCreateImagingFactory_Proxy(WINCODEC_SDK_VERSION, result.imagingFactory.put()));
+
+    winrt::check_hresult(CreateStreamOverRandomAccessStream(
+        stream.as<IUnknown>().get(), __uuidof(IStream), result.stream.put_void()));
+
+    winrt::check_hresult(result.imagingFactory->CreateDecoderFromStream(
+        result.stream.get(), nullptr, WICDecodeMetadataCacheOnDemand, result.decoder.put()));
+
+    if (!result.decoder) {
+      result.errorInfo = std::make_shared<facebook::react::ImageErrorInfo>();
+      result.errorInfo->error = "Failed to decode the image.";
+    }
+  } catch (winrt::hresult_error const &ex) {
+    result.decoder = nullptr;
+    result.errorInfo = std::make_shared<facebook::react::ImageErrorInfo>();
+    result.errorInfo->error = ::Microsoft::ReactNative::FormatHResultError(winrt::hresult_error(ex));
+  }
+  return result;
+}
+
 std::tuple<
     winrt::com_ptr<IWICBitmapSource>,
     winrt::com_ptr<IWICImagingFactory>,
     std::shared_ptr<facebook::react::ImageErrorInfo>>
 wicBitmapSourceFromStream(const winrt::Windows::Storage::Streams::IRandomAccessStream &stream) noexcept {
+  auto result = wicDecoderFromStream(stream);
+  if (result.errorInfo) {
+    return {nullptr, nullptr, result.errorInfo};
+  }
   try {
-    winrt::com_ptr<IWICImagingFactory> imagingFactory;
-    winrt::check_hresult(WICCreateImagingFactory_Proxy(WINCODEC_SDK_VERSION, imagingFactory.put()));
-
-    winrt::com_ptr<IStream> istream;
-    winrt::check_hresult(
-        CreateStreamOverRandomAccessStream(stream.as<IUnknown>().get(), __uuidof(IStream), istream.put_void()));
-
-    winrt::com_ptr<IWICBitmapDecoder> bitmapDecoder;
-    winrt::check_hresult(imagingFactory->CreateDecoderFromStream(
-        istream.get(), nullptr, WICDecodeMetadataCacheOnDemand, bitmapDecoder.put()));
-
-    if (!bitmapDecoder) {
-      auto errorInfo = std::make_shared<facebook::react::ImageErrorInfo>();
-      errorInfo->error = "Failed to decode the image.";
-      return {nullptr, nullptr, errorInfo};
-    }
-
     winrt::com_ptr<IWICBitmapFrameDecode> decodedFrame;
-    winrt::check_hresult(bitmapDecoder->GetFrame(0, decodedFrame.put()));
-    return {decodedFrame, imagingFactory, nullptr};
+    winrt::check_hresult(result.decoder->GetFrame(0, decodedFrame.put()));
+    return {decodedFrame, result.imagingFactory, nullptr};
   } catch (winrt::hresult_error const &ex) {
     auto errorInfo = std::make_shared<facebook::react::ImageErrorInfo>();
     errorInfo->error = ::Microsoft::ReactNative::FormatHResultError(winrt::hresult_error(ex));
@@ -263,15 +274,35 @@ namespace winrt::Microsoft::ReactNative::Composition::implementation {
 ImageResponseOrImageErrorInfo StreamImageResponse::ResolveImage() {
   ImageResponseOrImageErrorInfo imageOrError;
   try {
-    auto result = ::Microsoft::ReactNative::wicBitmapSourceFromStream(m_stream);
+    auto result = ::Microsoft::ReactNative::wicDecoderFromStream(m_stream);
 
-    if (auto errorInfo = std::get<std::shared_ptr<facebook::react::ImageErrorInfo>>(result)) {
-      imageOrError.errorInfo = errorInfo;
+    if (result.errorInfo) {
+      imageOrError.errorInfo = result.errorInfo;
       return imageOrError;
     }
 
-    auto imagingFactory = std::get<winrt::com_ptr<IWICImagingFactory>>(result);
-    auto decodedFrame = std::get<winrt::com_ptr<IWICBitmapSource>>(result);
+    auto &imagingFactory = result.imagingFactory;
+
+    // An animated GIF, WebP or APNG: keep its frames for the view to play, and show the composited
+    // first frame (a GIF's first frame alone can be smaller than the image). Anything that fails here
+    // falls back to the still first frame below.
+    if (auto animatedImage = ::Microsoft::ReactNative::AnimatedImage::TryCreate(
+            imagingFactory.get(), result.decoder.get(), result.stream.get())) {
+      try {
+        ::Microsoft::ReactNative::AnimatedImageReader reader(animatedImage);
+        auto firstFrame = reader.Next();
+        imageOrError.image =
+            std::make_shared<winrt::Microsoft::ReactNative::Composition::implementation::ImageResponseImage>();
+        imageOrError.image->m_wicbmp = firstFrame.bitmap;
+        imageOrError.image->m_animatedImage = animatedImage;
+        return imageOrError;
+      } catch (winrt::hresult_error const &) {
+        imageOrError.image = nullptr;
+      }
+    }
+
+    winrt::com_ptr<IWICBitmapFrameDecode> decodedFrame;
+    winrt::check_hresult(result.decoder->GetFrame(0, decodedFrame.put()));
 
     winrt::com_ptr<IWICFormatConverter> converter;
     winrt::check_hresult(imagingFactory->CreateFormatConverter(converter.put()));

@@ -11,8 +11,10 @@
 #include <react/renderer/imagemanager/ImageResponseObserver.h>
 #include <wincodec.h>
 #include <winrt/Windows.UI.Composition.h>
+#include <chrono>
 #include "CompositionHelpers.h"
 #include "CompositionViewComponentView.h"
+#include "AnimatedImage.h"
 #include "ImageResponseImage.h"
 
 #pragma warning(push)
@@ -47,6 +49,7 @@ struct ImageComponentView : ImageComponentViewT<ImageComponentView, ViewComponen
   void updateState(facebook::react::State::Shared const &state, facebook::react::State::Shared const &oldState) noexcept
       override;
   void prepareForRecycle() noexcept override;
+  void HandleCommand(const winrt::Microsoft::ReactNative::HandleCommandArgs &args) noexcept override;
   void OnRenderingDeviceLost() noexcept override;
   void onThemeChanged() noexcept override;
 
@@ -94,11 +97,28 @@ struct ImageComponentView : ImageComponentViewT<ImageComponentView, ViewComponen
   void setStateAndResubscribeImageResponseObserver(
       facebook::react::ImageShadowNode::ConcreteState::Shared const &state) noexcept;
   bool themeEffectsImage() const noexcept;
+  IWICBitmap *currentBitmap() const noexcept;
+
+  // Animated images (GIF, WebP, APNG). The next frame is decoded in the background and posted back to
+  // PresentAnimationFrame once the shown frame's duration is up; a new generation drops it.
+  void StartAnimation() noexcept;
+  void StopAnimation() noexcept;
+  void ResetAnimation() noexcept;
+  void ScheduleNextAnimationFrame(std::chrono::steady_clock::time_point shownAt, uint32_t shownDurationMs) noexcept;
+  void PresentAnimationFrame(uint32_t generation, const ::Microsoft::ReactNative::AnimatedImageFrame &frame) noexcept;
 
   winrt::Microsoft::ReactNative::Composition::Experimental::IDrawingSurfaceBrush m_drawingSurface;
   std::shared_ptr<ImageResponseImage> m_imageResponseImage;
   std::shared_ptr<WindowsImageResponseObserver> m_imageResponseObserver;
   bool m_requiresImageRedraw{true};
+  struct AnimationState;
+  std::shared_ptr<AnimationState> m_animation;
+  winrt::com_ptr<IWICBitmap> m_animationFrame;
+  uint32_t m_animationFrameDurationMs{0};
+  uint32_t m_animationPlays{0};
+  bool m_animationRunning{false};
+  // Set by the stopAnimating command, cleared by startAnimating; kept across source changes.
+  bool m_animationStopped{false};
   facebook::react::ImageShadowNode::ConcreteState::Shared m_state;
 };
 

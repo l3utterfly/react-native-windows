@@ -21,12 +21,26 @@
 #include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.Web.Http.Headers.h>
 #include <winrt/Windows.Web.Http.h>
+#include <atomic>
+#include <mutex>
 #include "CompositionHelpers.h"
 #include "RootComponentView.h"
 
 extern "C" HRESULT WINAPI WICCreateImagingFactory_Proxy(UINT SDKVersion, IWICImagingFactory **ppIWICImagingFactory);
 
 namespace winrt::Microsoft::ReactNative::Composition::implementation {
+
+// One view's playback of an animated image. One background decode uses the reader at a time (the
+// mutex covers a stale decode still running after a restart); a decode whose generation is no longer
+// current is dropped.
+struct ImageComponentView::AnimationState {
+  explicit AnimationState(std::shared_ptr<const ::Microsoft::ReactNative::AnimatedImage> image) noexcept
+      : reader(std::move(image)) {}
+
+  std::mutex mutex;
+  ::Microsoft::ReactNative::AnimatedImageReader reader;
+  std::atomic<uint32_t> generation{0};
+};
 
 ImageComponentView::WindowsImageResponseObserver::WindowsImageResponseObserver(
     winrt::Microsoft::ReactNative::ReactContext const &reactContext,
@@ -129,9 +143,13 @@ void ImageComponentView::didReceiveImage(const std::shared_ptr<ImageResponseImag
   assert(uiDispatcher.HasThreadAccess());
 #endif
 
+  ResetAnimation();
   m_imageResponseImage = imageResponseImage;
-  m_requiresImageRedraw = true;
+  // The surface is sized to the bitmap it was created for. Redrawing a new source into it would leave
+  // the new bitmap in its top-left corner, and the brush stretches the whole surface, so recreate it.
+  m_drawingSurface = nullptr;
   ensureDrawingSurface();
+  StartAnimation();
 }
 
 void ImageComponentView::didReceiveFailureFromObserver(const facebook::react::ImageLoadError &error) noexcept {
@@ -201,7 +219,137 @@ void ImageComponentView::setStateAndResubscribeImageResponseObserver(
 }
 
 void ImageComponentView::prepareForRecycle() noexcept {
+  ResetAnimation();
+  m_animationStopped = false; // a recycled view starts playing, as a new one does
   setStateAndResubscribeImageResponseObserver(nullptr);
+}
+
+// expo-image's startAnimating/stopAnimating. A stop lasts until the next start, across new sources.
+void ImageComponentView::HandleCommand(const winrt::Microsoft::ReactNative::HandleCommandArgs &args) noexcept {
+  auto commandName = args.CommandName();
+  if (commandName == L"startAnimating") {
+    m_animationStopped = false;
+    StartAnimation();
+    args.Handled(true);
+    return;
+  }
+  if (commandName == L"stopAnimating") {
+    m_animationStopped = true;
+    StopAnimation();
+    args.Handled(true);
+    return;
+  }
+  Super::HandleCommand(args);
+}
+
+IWICBitmap *ImageComponentView::currentBitmap() const noexcept {
+  return m_animationFrame ? m_animationFrame.get() : m_imageResponseImage->m_wicbmp.get();
+}
+
+void ImageComponentView::StartAnimation() noexcept {
+  if (m_animationRunning || m_animationStopped || !m_imageResponseImage || !m_imageResponseImage->m_animatedImage) {
+    return;
+  }
+  const auto &image = m_imageResponseImage->m_animatedImage;
+  if (image->playCount > 0 && m_animationPlays >= image->playCount) {
+    m_animationPlays = 0; // finished: a start plays it again
+  }
+  if (!m_animation) {
+    m_animation = std::make_shared<AnimationState>(image);
+  }
+  m_animationRunning = true;
+  ++m_animation->generation;
+  ScheduleNextAnimationFrame(std::chrono::steady_clock::now(), m_animationFrameDurationMs);
+}
+
+void ImageComponentView::StopAnimation() noexcept {
+  if (!m_animationRunning) {
+    return;
+  }
+  m_animationRunning = false;
+  if (m_animation) {
+    ++m_animation->generation;
+  }
+}
+
+void ImageComponentView::ResetAnimation() noexcept {
+  StopAnimation();
+  m_animation = nullptr;
+  m_animationFrame = nullptr;
+  m_animationFrameDurationMs = 0;
+  m_animationPlays = 0;
+}
+
+void ImageComponentView::ScheduleNextAnimationFrame(
+    std::chrono::steady_clock::time_point shownAt,
+    uint32_t shownDurationMs) noexcept {
+  [](winrt::weak_ref<ImageComponentView> weakThis,
+     winrt::Microsoft::ReactNative::ReactDispatcher uiDispatcher,
+     std::shared_ptr<AnimationState> animation,
+     uint32_t generation,
+     std::chrono::steady_clock::time_point shownAt,
+     uint32_t shownDurationMs) -> winrt::fire_and_forget {
+    co_await winrt::resume_background();
+
+    ::Microsoft::ReactNative::AnimatedImageFrame frame;
+    {
+      std::lock_guard lock(animation->mutex);
+      if (animation->generation != generation) {
+        co_return;
+      }
+      try {
+        // A new reader first decodes the frame already on screen (the image's first frame), to know
+        // how long it stays up and to composite the next frame onto it.
+        if (animation->reader.IsAtStart()) {
+          shownDurationMs = animation->reader.Next().durationMs;
+        }
+        frame = animation->reader.Next();
+      } catch (...) {
+        co_return; // a frame that can't be decoded ends playback on the last good one
+      }
+    }
+
+    auto due = shownAt + std::chrono::milliseconds(shownDurationMs);
+    auto now = std::chrono::steady_clock::now();
+    if (due > now) {
+      co_await winrt::resume_after(std::chrono::duration_cast<winrt::Windows::Foundation::TimeSpan>(due - now));
+    }
+    if (animation->generation != generation) {
+      co_return;
+    }
+    uiDispatcher.Post([weakThis, generation, frame = std::move(frame)]() {
+      if (auto view = weakThis.get()) {
+        view->PresentAnimationFrame(generation, frame);
+      }
+    });
+  }(get_weak(), m_reactContext.UIDispatcher(), m_animation, m_animation->generation.load(), shownAt, shownDurationMs);
+}
+
+void ImageComponentView::PresentAnimationFrame(
+    uint32_t generation,
+    const ::Microsoft::ReactNative::AnimatedImageFrame &frame) noexcept {
+  if (!m_animationRunning || !m_animation || m_animation->generation != generation || !frame.bitmap) {
+    return;
+  }
+  auto shownAt = std::chrono::steady_clock::now();
+  m_animationFrame = frame.bitmap;
+  m_animationFrameDurationMs = frame.durationMs;
+  // Every frame is the size of the canvas, so the surface is redrawn in place.
+  if (m_drawingSurface) {
+    DrawImage();
+  } else {
+    ensureDrawingSurface();
+  }
+
+  if (frame.isLastFrame) {
+    ++m_animationPlays;
+    auto playCount = m_imageResponseImage->m_animatedImage->playCount;
+    if (playCount > 0 && m_animationPlays >= playCount) {
+      StopAnimation(); // stays on the last frame, as browsers do
+      return;
+    }
+  }
+  ScheduleNextAnimationFrame(shownAt, frame.durationMs);
 }
 
 winrt::Microsoft::ReactNative::ImageProps ImageComponentView::ImageProps() noexcept {
@@ -252,7 +400,7 @@ void ImageComponentView::ensureDrawingSurface() noexcept {
 
   UINT width = 0, height = 0;
   if (m_imageResponseImage->m_wicbmp) {
-    winrt::check_hresult(m_imageResponseImage->m_wicbmp->GetSize(&width, &height));
+    winrt::check_hresult(currentBitmap()->GetSize(&width, &height));
   }
 
   if (!m_drawingSurface && m_imageResponseImage->m_wicbmp) {
@@ -342,7 +490,7 @@ void ImageComponentView::DrawImage() noexcept {
   if (auto d2dDeviceContext = autoDraw.GetRenderTarget()) {
     winrt::com_ptr<ID2D1Bitmap1> bitmap;
     winrt::check_hresult(
-        d2dDeviceContext->CreateBitmapFromWicBitmap(m_imageResponseImage->m_wicbmp.get(), nullptr, bitmap.put()));
+        d2dDeviceContext->CreateBitmapFromWicBitmap(currentBitmap(), nullptr, bitmap.put()));
 
     d2dDeviceContext->Clear(D2D1::ColorF(D2D1::ColorF::Black, 0.0f));
     if (viewProps()->backgroundColor) {
@@ -359,7 +507,7 @@ void ImageComponentView::DrawImage() noexcept {
       winrt::com_ptr<ID2D1Effect> bitmapEffects;
       winrt::check_hresult(d2dDeviceContext->CreateEffect(CLSID_D2D1BitmapSource, bitmapEffects.put()));
       winrt::check_hresult(
-          bitmapEffects->SetValue(D2D1_BITMAPSOURCE_PROP_WIC_BITMAP_SOURCE, m_imageResponseImage->m_wicbmp.get()));
+          bitmapEffects->SetValue(D2D1_BITMAPSOURCE_PROP_WIC_BITMAP_SOURCE, currentBitmap()));
 
       if (imgProps.blurRadius > 0) {
         winrt::com_ptr<ID2D1Effect> gaussianBlurEffect;
@@ -407,7 +555,7 @@ void ImageComponentView::DrawImage() noexcept {
       }
     } else {
       UINT width, height;
-      winrt::check_hresult(m_imageResponseImage->m_wicbmp->GetSize(&width, &height));
+      winrt::check_hresult(currentBitmap()->GetSize(&width, &height));
 
       D2D1_RECT_F rect = D2D1::RectF(
           static_cast<float>(offset.x),

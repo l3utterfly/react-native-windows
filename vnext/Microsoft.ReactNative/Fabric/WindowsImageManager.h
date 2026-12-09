@@ -39,6 +39,15 @@ struct WindowsImageManager {
   std::shared_ptr<winrt::Microsoft::ReactNative::Composition::implementation::UriImageManager> m_uriImageManager;
 };
 
+struct WicDecoderOrError {
+  winrt::com_ptr<IWICBitmapDecoder> decoder;
+  winrt::com_ptr<IWICImagingFactory> imagingFactory;
+  winrt::com_ptr<IStream> stream;
+  std::shared_ptr<facebook::react::ImageErrorInfo> errorInfo;
+};
+
+WicDecoderOrError wicDecoderFromStream(const winrt::Windows::Storage::Streams::IRandomAccessStream &stream) noexcept;
+
 std::tuple<
     winrt::com_ptr<IWICBitmapSource>,
     winrt::com_ptr<IWICImagingFactory>,
