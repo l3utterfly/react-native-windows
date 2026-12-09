@@ -362,7 +362,10 @@ class TurboModuleImpl : public facebook::react::TurboModule {
                                               .getPropertyAsFunction(runtime, "assign")
                                               .call(runtime, error, errorData.getObject(runtime));
                                         }
-                                        rejectHolder->Value().call(runtime, args[0]);
+                                        // Layla: reject with the Error built above. Upstream passed the raw
+                                        // errorData ({code, message, userInfo}), so JS got a plain object and
+                                        // String(error) read "[object Object]".
+                                        rejectHolder->Value().call(runtime, error);
                                         rejectHolder->allowRelease();
                                       }
                                       if (auto resolveHolder = weakResolve.lock()) {
