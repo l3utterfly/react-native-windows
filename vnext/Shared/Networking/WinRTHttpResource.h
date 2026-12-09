@@ -24,7 +24,7 @@ class WinRTHttpResource : public IHttpResource,
                           public std::enable_shared_from_this<WinRTHttpResource> {
   winrt::Windows::Web::Http::IHttpClient m_client;
   std::mutex m_mutex;
-  std::unordered_map<int64_t, ResponseOperation> m_responses;
+  std::unordered_map<int64_t, winrt::Windows::Foundation::IAsyncAction> m_responses;
 
   std::function<void(int64_t requestId)> m_onRequestSuccess;
   std::function<void(int64_t requestId, Response &&response)> m_onResponse;
@@ -41,9 +41,13 @@ class WinRTHttpResource : public IHttpResource,
   std::weak_ptr<IRequestBodyHandler> m_requestBodyHandler;
   std::weak_ptr<IResponseHandler> m_responseHandler;
 
-  void TrackResponse(int64_t requestId, ResponseOperation response) noexcept;
+  void TrackResponse(int64_t requestId, winrt::Windows::Foundation::IAsyncAction response) noexcept;
 
   void UntrackResponse(int64_t requestId) noexcept;
+
+  winrt::Windows::Foundation::IAsyncAction ReadResponse(
+      winrt::Windows::Web::Http::HttpRequestMessage request,
+      winrt::Windows::Foundation::IInspectable args);
 
   winrt::fire_and_forget PerformSendRequest(
       winrt::Windows::Web::Http::HttpMethod &&method,

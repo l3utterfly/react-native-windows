@@ -16,6 +16,7 @@
 #include "Networking/NetworkPropertyIds.h"
 #include "OriginPolicyHttpFilter.h"
 #include "RedirectHttpFilter.h"
+#include <atomic>
 
 // Boost Libraries
 #include <boost/algorithm/string.hpp>
@@ -38,13 +39,16 @@ using winrt::hresult_error;
 using winrt::to_hstring;
 using winrt::Microsoft::ReactNative::JSValueObject;
 using winrt::Windows::Foundation::IAsyncOperation;
+using winrt::Windows::Foundation::IAsyncAction;
 using winrt::Windows::Foundation::IInspectable;
 using winrt::Windows::Foundation::Uri;
 using winrt::Windows::Security::Cryptography::CryptographicBuffer;
 using winrt::Windows::Storage::StorageFile;
 using winrt::Windows::Storage::Streams::DataReader;
+using winrt::Windows::Storage::Streams::InputStreamOptions;
 using winrt::Windows::Storage::Streams::UnicodeEncoding;
 using winrt::Windows::Web::Http::HttpBufferContent;
+using winrt::Windows::Web::Http::HttpCompletionOption;
 using winrt::Windows::Web::Http::HttpMethod;
 using winrt::Windows::Web::Http::HttpRequestMessage;
 using winrt::Windows::Web::Http::HttpStreamContent;
@@ -66,6 +70,18 @@ constexpr uint32_t operator""_MiB(unsigned long long int x) {
 constexpr char responseTypeText[] = "text";
 constexpr char responseTypeBase64[] = "base64";
 constexpr char responseTypeBlob[] = "blob";
+
+// JS events carry strings, so retain a UTF-8 code point split across network reads.
+size_t CompleteUtf8Prefix(const string &text) {
+  if (text.empty()) return 0;
+  size_t start = text.size() - 1;
+  while (start > 0 && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) --start;
+  const auto lead = static_cast<unsigned char>(text[start]);
+  const size_t width = lead >= 0xC2 && lead <= 0xDF ? 2
+      : lead >= 0xE0 && lead <= 0xEF ? 3
+      : lead >= 0xF0 && lead <= 0xF4 ? 4 : 1;
+  return text.size() - start < width ? start : text.size();
+}
 
 } // namespace
 namespace Microsoft::React::Networking {
@@ -319,7 +335,7 @@ void WinRTHttpResource::SendRequest(
 }
 
 void WinRTHttpResource::AbortRequest(int64_t requestId) noexcept /*override*/ {
-  ResponseOperation request{nullptr};
+  IAsyncAction request{nullptr};
 
   {
     scoped_lock lock{m_mutex};
@@ -388,7 +404,7 @@ void WinRTHttpResource::SetOnError(
 
 #pragma endregion IHttpResource
 
-void WinRTHttpResource::TrackResponse(int64_t requestId, ResponseOperation response) noexcept {
+void WinRTHttpResource::TrackResponse(int64_t requestId, IAsyncAction response) noexcept {
   scoped_lock lock{m_mutex};
   m_responses[requestId] = response;
 }
@@ -452,29 +468,29 @@ WinRTHttpResource::PerformSendRequest(HttpMethod &&method, Uri &&rtUri, IInspect
   }
 
   try {
-    auto sendRequestOp = self->m_client.SendRequestAsync(coRequest);
-
-    auto isText = reqArgs->ResponseType == responseTypeText;
+    // Track the entire body read: the HTTP send finishes at headers for streams.
+    // Cancellation and timeouts must still interrupt a pending LoadAsync afterwards.
+    auto sendRequestOp = self->ReadResponse(coRequest, coArgs);
 
     self->TrackResponse(reqArgs->RequestId, sendRequestOp);
 
     if (reqArgs->Timeout > 0) {
       // See https://devblogs.microsoft.com/oldnewthing/20220415-00/?p=106486
-      auto timedOut = std::make_shared<bool>(false);
-      auto sendRequestTimeout = [](auto timedOut, auto milliseconds) -> ResponseOperation {
+      auto timedOut = std::make_shared<std::atomic<bool>>(false);
+      auto sendRequestTimeout = [](auto timedOut, auto milliseconds) -> IAsyncAction {
         // Convert milliseconds to "ticks" (10^-7 seconds)
         co_await winrt::resume_after(winrt::Windows::Foundation::TimeSpan{milliseconds * 10000});
         *timedOut = true;
-        co_return nullptr;
+        co_return;
       }(timedOut, reqArgs->Timeout);
 
-      co_await lessthrow_await_adapter<ResponseOperation>{winrt::when_any(sendRequestOp, sendRequestTimeout)};
+      co_await lessthrow_await_adapter<IAsyncAction>{winrt::when_any(sendRequestOp, sendRequestTimeout)};
 
       // Cancel either still unfinished coroutine.
       sendRequestTimeout.Cancel();
       sendRequestOp.Cancel();
 
-      if (*timedOut) {
+      if (timedOut->load()) {
         if (self->m_onError) {
           // TODO: Try to replace with either:
           //       WININET_E_TIMEOUT
@@ -485,7 +501,7 @@ WinRTHttpResource::PerformSendRequest(HttpMethod &&method, Uri &&rtUri, IInspect
         co_return self->UntrackResponse(reqArgs->RequestId);
       }
     } else {
-      co_await lessthrow_await_adapter<ResponseOperation>{sendRequestOp};
+      co_await lessthrow_await_adapter<IAsyncAction>{sendRequestOp};
     }
 
     auto result = sendRequestOp.ErrorCode();
@@ -494,118 +510,6 @@ WinRTHttpResource::PerformSendRequest(HttpMethod &&method, Uri &&rtUri, IInspect
         self->m_onError(reqArgs->RequestId, Utilities::HResultToString(std::move(result)), false);
       }
       co_return self->UntrackResponse(reqArgs->RequestId);
-    }
-
-    auto response = sendRequestOp.GetResults();
-    if (response) {
-      if (self->m_onResponse) {
-        auto url = to_string(response.RequestMessage().RequestUri().AbsoluteUri());
-
-        // Gather headers for both the response content and the response itself
-        // See Invoke-WebRequest PowerShell cmdlet or Chromium response handling
-        Headers responseHeaders;
-        for (auto header : response.Headers()) {
-          responseHeaders.emplace(to_string(header.Key()), to_string(header.Value()));
-        }
-        for (auto header : response.Content().Headers()) {
-          responseHeaders.emplace(to_string(header.Key()), to_string(header.Value()));
-        }
-
-        self->m_onResponse(
-            reqArgs->RequestId,
-            {static_cast<int32_t>(response.StatusCode()), std::move(url), std::move(responseHeaders)});
-      }
-    }
-
-    // #9534 - Support HTTP incremental updates
-    if (response && response.Content()) {
-      auto inputStream = co_await response.Content().ReadAsInputStreamAsync();
-      auto reader = DataReader{inputStream};
-
-      // Accumulate all incoming request data in 8MB chunks
-      // Note, the minimum apparent valid chunk size is 128 KB
-      // Apple's implementation appears to grab 5-8 KB chunks
-      const uint32_t segmentSize = reqArgs->IncrementalUpdates ? 128_KiB : 8_MiB;
-
-      // Let response handler take over, if set
-      if (auto responseHandler = self->m_responseHandler.lock()) {
-        if (responseHandler->Supports(reqArgs->ResponseType)) {
-          vector<uint8_t> responseData{};
-          while (auto loaded = co_await reader.LoadAsync(segmentSize)) {
-            auto length = reader.UnconsumedBufferLength();
-            auto data = vector<uint8_t>(length);
-            reader.ReadBytes(data);
-
-            responseData.insert(responseData.cend(), data.cbegin(), data.cend());
-          }
-
-          auto blob = responseHandler->ToResponseData(std::move(responseData));
-
-          if (self->m_onDataObject && self->m_onRequestSuccess) {
-            self->m_onDataObject(reqArgs->RequestId, std::move(blob));
-            self->m_onRequestSuccess(reqArgs->RequestId);
-          }
-
-          if (self->m_onComplete) {
-            self->m_onComplete(reqArgs->RequestId);
-          }
-          co_return self->UntrackResponse(reqArgs->RequestId);
-        }
-      }
-
-      if (isText) {
-        reader.UnicodeEncoding(UnicodeEncoding::Utf8);
-      }
-
-      int64_t receivedBytes = 0;
-      string responseData;
-      winrt::Windows::Storage::Streams::IBuffer buffer;
-      while (auto loaded = co_await reader.LoadAsync(segmentSize)) {
-        auto length = reader.UnconsumedBufferLength();
-        receivedBytes += length;
-
-        if (isText) {
-          auto data = vector<uint8_t>(length);
-          reader.ReadBytes(data);
-
-          auto incrementData = string(Common::Utilities::CheckedReinterpretCast<char *>(data.data()), data.size());
-          // #9534 - Send incremental updates.
-          // See https://github.com/facebook/react-native/blob/v0.70.6/Libraries/Network/RCTNetworking.mm#L561
-          if (reqArgs->IncrementalUpdates) {
-            responseData = std::move(incrementData);
-
-            if (self->m_onIncrementalData) {
-              // For total, see #10849
-              self->m_onIncrementalData(reqArgs->RequestId, std::move(responseData), receivedBytes, 0 /*total*/);
-            }
-          } else {
-            responseData += std::move(incrementData);
-          }
-        } else {
-          buffer = reader.ReadBuffer(length);
-          auto data = CryptographicBuffer::EncodeToBase64String(buffer);
-
-          responseData += winrt::to_string(std::wstring_view(data));
-
-          if (self->m_onDataProgress) {
-            // For total, see #10849
-            self->m_onDataProgress(reqArgs->RequestId, receivedBytes, 0 /*total*/);
-          }
-        }
-      }
-
-      // If dealing with text-incremental response data, use m_onIncrementalData instead
-      if (self->m_onData && !(reqArgs->IncrementalUpdates && isText)) {
-        self->m_onData(reqArgs->RequestId, std::move(responseData));
-      }
-
-      if (self->m_onComplete) {
-        self->m_onComplete(reqArgs->RequestId);
-      }
-    } else {
-      if (self->m_onError) {
-        self->m_onError(reqArgs->RequestId, response == nullptr ? "request failed" : "No response content", false);
-      }
     }
   } catch (std::exception const &e) {
     if (self->m_onError) {
@@ -623,6 +527,135 @@ WinRTHttpResource::PerformSendRequest(HttpMethod &&method, Uri &&rtUri, IInspect
 
   self->UntrackResponse(reqArgs->RequestId);
 } // PerformSendRequest
+
+IAsyncAction WinRTHttpResource::ReadResponse(HttpRequestMessage request, IInspectable args) {
+  auto self = shared_from_this();
+  auto reqArgs = args.as<RequestArgs>();
+  auto cancellation = co_await winrt::get_cancellation_token();
+  cancellation.enable_propagation();
+  const bool isText = reqArgs->ResponseType == responseTypeText;
+  const bool streamingText = isText && reqArgs->IncrementalUpdates;
+  auto response = co_await self->m_client.SendRequestAsync(
+      request, streamingText ? HttpCompletionOption::ResponseHeadersRead : HttpCompletionOption::ResponseContentRead);
+  if (response) {
+    if (self->m_onResponse) {
+      auto url = to_string(response.RequestMessage().RequestUri().AbsoluteUri());
+
+      // Gather headers for both the response content and the response itself
+      // See Invoke-WebRequest PowerShell cmdlet or Chromium response handling
+      Headers responseHeaders;
+      for (auto header : response.Headers()) {
+        responseHeaders.emplace(to_string(header.Key()), to_string(header.Value()));
+      }
+      for (auto header : response.Content().Headers()) {
+        responseHeaders.emplace(to_string(header.Key()), to_string(header.Value()));
+      }
+
+      self->m_onResponse(
+          reqArgs->RequestId,
+          {static_cast<int32_t>(response.StatusCode()), std::move(url), std::move(responseHeaders)});
+    }
+  }
+
+  // #9534 - Support HTTP incremental updates
+  if (response && response.Content()) {
+    auto inputStream = co_await response.Content().ReadAsInputStreamAsync();
+    auto reader = DataReader{inputStream};
+    if (streamingText) reader.InputStreamOptions(InputStreamOptions::Partial);
+
+    // Partial reads return available bytes immediately, without waiting to fill this buffer.
+    const uint32_t segmentSize = streamingText ? 8_KiB : (reqArgs->IncrementalUpdates ? 128_KiB : 8_MiB);
+
+    // Let response handler take over, if set
+    if (auto responseHandler = self->m_responseHandler.lock()) {
+      if (responseHandler->Supports(reqArgs->ResponseType)) {
+        vector<uint8_t> responseData{};
+        while (auto loaded = co_await reader.LoadAsync(segmentSize)) {
+          auto length = reader.UnconsumedBufferLength();
+          auto data = vector<uint8_t>(length);
+          reader.ReadBytes(data);
+
+          responseData.insert(responseData.cend(), data.cbegin(), data.cend());
+        }
+
+        auto blob = responseHandler->ToResponseData(std::move(responseData));
+
+        if (self->m_onDataObject && self->m_onRequestSuccess) {
+          self->m_onDataObject(reqArgs->RequestId, std::move(blob));
+          self->m_onRequestSuccess(reqArgs->RequestId);
+        }
+
+        if (self->m_onComplete) {
+          self->m_onComplete(reqArgs->RequestId);
+        }
+        co_return;
+      }
+    }
+
+    if (isText) {
+      reader.UnicodeEncoding(UnicodeEncoding::Utf8);
+    }
+
+    int64_t receivedBytes = 0;
+    string responseData;
+    winrt::Windows::Storage::Streams::IBuffer buffer;
+    while (auto loaded = co_await reader.LoadAsync(segmentSize)) {
+      auto length = reader.UnconsumedBufferLength();
+      receivedBytes += length;
+
+      if (isText) {
+        auto data = vector<uint8_t>(length);
+        reader.ReadBytes(data);
+
+        auto incrementData = string(Common::Utilities::CheckedReinterpretCast<char *>(data.data()), data.size());
+        // #9534 - Send incremental updates.
+        // See https://github.com/facebook/react-native/blob/v0.70.6/Libraries/Network/RCTNetworking.mm#L561
+        if (reqArgs->IncrementalUpdates) {
+          responseData += incrementData;
+          const auto complete = CompleteUtf8Prefix(responseData);
+          if (complete > 0) {
+            auto text = responseData.substr(0, complete);
+            responseData.erase(0, complete);
+            if (self->m_onIncrementalData) {
+              // For total, see #10849
+              self->m_onIncrementalData(reqArgs->RequestId, std::move(text), receivedBytes, 0 /*total*/);
+            }
+          }
+        } else {
+          responseData += std::move(incrementData);
+        }
+      } else {
+        buffer = reader.ReadBuffer(length);
+        auto data = CryptographicBuffer::EncodeToBase64String(buffer);
+
+        responseData += winrt::to_string(std::wstring_view(data));
+
+        if (self->m_onDataProgress) {
+          // For total, see #10849
+          self->m_onDataProgress(reqArgs->RequestId, receivedBytes, 0 /*total*/);
+        }
+      }
+    }
+
+    // Replace an unfinished code point at EOF, just as a streaming UTF-8 decoder would.
+    if (streamingText && !responseData.empty() && self->m_onIncrementalData) {
+      self->m_onIncrementalData(reqArgs->RequestId, "\xEF\xBF\xBD", receivedBytes, 0 /*total*/);
+    }
+
+    // If dealing with text-incremental response data, use m_onIncrementalData instead
+    if (self->m_onData && !(reqArgs->IncrementalUpdates && isText)) {
+      self->m_onData(reqArgs->RequestId, std::move(responseData));
+    }
+
+    if (self->m_onComplete) {
+      self->m_onComplete(reqArgs->RequestId);
+    }
+  } else {
+    if (self->m_onError) {
+      self->m_onError(reqArgs->RequestId, response == nullptr ? "request failed" : "No response content", false);
+    }
+  }
+}
 
 #pragma region IHttpModuleProxy
 
