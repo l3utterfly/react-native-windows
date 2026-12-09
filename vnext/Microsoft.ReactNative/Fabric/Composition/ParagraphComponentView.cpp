@@ -130,7 +130,12 @@ void ParagraphComponentView::updateLayoutMetrics(
     facebook::react::LayoutMetrics const &oldLayoutMetrics) noexcept {
   Super::updateLayoutMetrics(layoutMetrics, oldLayoutMetrics);
 
-  if (layoutMetrics.pointScaleFactor != oldLayoutMetrics.pointScaleFactor) {
+  // Both the DirectWrite layout and its drawing surface depend on the content
+  // box. A layout-only resize does not necessarily produce a new paragraph state.
+  // Keeping the old surface then clips text even though Yoga allocated more space.
+  if (layoutMetrics.frame.size != oldLayoutMetrics.frame.size ||
+      layoutMetrics.contentInsets != oldLayoutMetrics.contentInsets ||
+      layoutMetrics.pointScaleFactor != oldLayoutMetrics.pointScaleFactor) {
     m_textLayout = nullptr;
   }
 }
