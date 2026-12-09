@@ -969,13 +969,20 @@ void WindowsTextInputComponentView::OnPointerWheelChanged(
     auto delta = static_cast<float>(pointerPointProperties.MouseWheelDelta());
 
     if (m_textServices && !pointerPointProperties.IsHorizontalMouseWheel()) {
-      // Vertical scrolling
+      // Vertical scrolling. Only consume the wheel if the text actually moved, so a box with
+      // nothing to scroll (or already at that edge) lets an enclosing ScrollView scroll.
+      LONG vMin, vMax, vPosBefore, vPosAfter, vPage;
+      BOOL vEnabled;
+      m_textServices->TxGetVScroll(&vMin, &vMax, &vPosBefore, &vPage, &vEnabled);
       if (delta > 0) {
         m_textServices->TxSendMessage(WM_VSCROLL, SB_LINEUP, 0, nullptr);
       } else {
         m_textServices->TxSendMessage(WM_VSCROLL, SB_LINEDOWN, 0, nullptr);
       }
-      args.Handled(true);
+      m_textServices->TxGetVScroll(&vMin, &vMax, &vPosAfter, &vPage, &vEnabled);
+      if (vPosAfter != vPosBefore) {
+        args.Handled(true);
+      }
     }
     // Emit the onScroll event
     EmitOnScrollEvent();
