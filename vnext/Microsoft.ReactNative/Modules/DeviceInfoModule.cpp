@@ -48,10 +48,16 @@ void DeviceInfoHolder::InitDeviceInfoHolder(const Mso::React::IReactContext &con
               const auto pos = reinterpret_cast<WINDOWPOS *>(dwm.LParam);
               const auto newWidth = static_cast<float>(pos->cx);
               const auto newHeight = static_cast<float>(pos->cy);
-              const auto changed =
-                  (strongHolder->m_windowWidth != newWidth) || (strongHolder->m_windowHeight != newHeight);
+              // Moving to a monitor with another display scale arrives here too, after WM_DPICHANGED.
+              const auto newDpi = static_cast<float>(CALL_INDIRECT(L"user32.dll", GetDpiForWindow, hwnd));
+              const auto changed = (strongHolder->m_windowWidth != newWidth) ||
+                  (strongHolder->m_windowHeight != newHeight) || (newDpi > 0 && strongHolder->m_dpi != newDpi);
               strongHolder->m_windowWidth = newWidth;
               strongHolder->m_windowHeight = newHeight;
+              if (newDpi > 0) {
+                strongHolder->m_dpi = newDpi;
+                strongHolder->m_scale = newDpi / 96.0f;
+              }
               if (changed) {
                 strongHolder->notifyChanged();
               }
@@ -77,8 +83,10 @@ ReactNativeSpecs::DeviceInfoSpec_DimensionsPayload DeviceInfoHolder::GetDimensio
 
 ReactNativeSpecs::DeviceInfoSpec_DisplayMetricsAndroid DeviceInfoHolder::getWindow() noexcept {
   ReactNativeSpecs::DeviceInfoSpec_DisplayMetricsAndroid metrics;
-  metrics.width = m_windowWidth * m_scale;
-  metrics.height = m_windowHeight * m_scale;
+  // The window size is already in physical pixels (GetWindowRect / WINDOWPOS of a DPI-aware window). JS divides
+  // by scale to get DIPs.
+  metrics.width = m_windowWidth;
+  metrics.height = m_windowHeight;
   metrics.scale = m_scale;
   metrics.fontScale = m_textScaleFactor;
   metrics.densityDpi = m_dpi;
@@ -124,6 +132,10 @@ void DeviceInfoHolder::updateDeviceInfo() noexcept {
       m_screenWidth = static_cast<uint32_t>(rect.right - rect.left);
       m_screenHeight = static_cast<uint32_t>(rect.bottom - rect.top);
       m_dpi = static_cast<float>(CALL_INDIRECT(L"user32.dll", GetDpiForWindow, reinterpret_cast<HWND>(hwnd)));
+      // scale was never set and stayed 1, so at 200% JS saw PixelRatio 1 and a window twice its size in DIPs.
+      if (m_dpi > 0) {
+        m_scale = m_dpi / 96.0f;
+      }
     }
   }
 
