@@ -108,6 +108,29 @@ struct ParagraphComponentView : ParagraphComponentViewT<ParagraphComponentView, 
   // m_selectionStart <= m_selectionEnd
   void SetSelection(int32_t start, int32_t end) noexcept;
 
+  // ── Selection across paragraphs ──
+  // Paragraphs under one ancestor whose nativeID is "text-selection-scope" select as one text: a
+  // drag started in one of them (the anchor, which keeps the pointer capture and the focus) runs
+  // on through the others, which only paint the range the anchor gives them. The root view lists
+  // every paragraph holding part of the selection.
+
+  // The scope's selectable paragraphs in reading (tree) order; empty outside a scope.
+  std::vector<winrt::com_ptr<ParagraphComponentView>> SelectionScopeParagraphs() const noexcept;
+  // Moves the end of a drag started here to the paragraph nearest the pointer. False when that
+  // is this paragraph, which then handles the move alone.
+  bool ExtendSelectionAcrossParagraphs(
+      const winrt::Microsoft::ReactNative::Composition::Input::PointerRoutedEventArgs &args) noexcept;
+  // Selects all the text of every paragraph in the scope. False outside a scope.
+  bool SelectAllInScope() noexcept;
+  // Paints a range decided by another paragraph.
+  void SetSelectionRange(int32_t start, int32_t end) noexcept;
+  // The whole selection this paragraph is part of: one line per paragraph, tabs between
+  // paragraphs side by side (table cells).
+  std::string GetSelectionText() const noexcept;
+  int32_t TextLength() const noexcept;
+  // What an inline view is copied as: its accessibility label.
+  std::wstring AttachmentText(facebook::react::Tag tag) const noexcept;
+
   winrt::com_ptr<::IDWriteTextLayout> m_textLayout;
   facebook::react::AttributedStringBox m_attributedStringBox;
   facebook::react::ParagraphAttributes m_paragraphAttributes;

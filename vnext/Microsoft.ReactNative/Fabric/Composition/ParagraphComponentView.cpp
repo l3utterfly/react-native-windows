@@ -14,6 +14,8 @@
 #include <react/renderer/components/text/ParagraphShadowNode.h>
 #include <react/renderer/components/text/ParagraphState.h>
 #include <unicode.h>
+#include <algorithm>
+#include <limits>
 #include <winrt/Microsoft.ReactNative.Composition.h>
 #include <winrt/Microsoft.UI.Input.h>
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
@@ -662,6 +664,11 @@ void ParagraphComponentView::OnPointerMoved(
   facebook::react::Point localPt{position.X, position.Y};
   std::optional<int32_t> charPosition = GetClampedTextPosition(localPt);
 
+  if (ExtendSelectionAcrossParagraphs(args)) {
+    args.Handled(true);
+    return;
+  }
+
   if (charPosition) {
     if (m_isWordSelecting) {
       // Extend selection by whole words
@@ -723,6 +730,15 @@ void ParagraphComponentView::OnPointerReleased(
 
 void ParagraphComponentView::onLostFocus(
     const winrt::Microsoft::ReactNative::Composition::Input::RoutedEventArgs &args) noexcept {
+  // This paragraph holds the focus for the whole selection, so the other paragraphs' parts go too.
+  if (auto root = rootComponentView()) {
+    for (const auto &taggedView : root->ViewsWithTextSelection()) {
+      if (taggedView.Tag() == Tag()) {
+        root->ClearCurrentTextSelection();
+        break;
+      }
+    }
+  }
   ClearSelection();
 
   Super::onLostFocus(args);
@@ -764,19 +780,276 @@ std::string ParagraphComponentView::GetSelectedText() const noexcept {
   }
 
   const int32_t clampedEnd = std::min(selEnd, static_cast<int32_t>(utf16Text.length()));
-  const std::wstring selectedUtf16 =
-      utf16Text.substr(static_cast<size_t>(selStart), static_cast<size_t>(clampedEnd - selStart));
+
+  // An inline view is a single object replacement character in the text. It is copied as the
+  // view's accessibility label instead (inline maths carries its TeX source there), or left out
+  // when it has none.
+  std::wstring selectedUtf16;
+  int32_t copiedUpTo = selStart;
+  int32_t position = 0;
+  for (const auto &fragment : m_attributedStringBox.getValue().getFragments()) {
+    if (position >= clampedEnd) {
+      break;
+    }
+    if (fragment.isAttachment()) {
+      if (position >= selStart) {
+        selectedUtf16.append(utf16Text, static_cast<size_t>(copiedUpTo), static_cast<size_t>(position - copiedUpTo));
+        selectedUtf16.append(AttachmentText(fragment.parentShadowView.tag));
+        copiedUpTo = position + 1;
+      }
+      position += 1;
+    } else {
+      position += static_cast<int32_t>(::Microsoft::Common::Unicode::Utf8ToUtf16Length(fragment.string));
+    }
+  }
+  if (clampedEnd > copiedUpTo) {
+    selectedUtf16.append(utf16Text, static_cast<size_t>(copiedUpTo), static_cast<size_t>(clampedEnd - copiedUpTo));
+  }
   return ::Microsoft::Common::Unicode::Utf16ToUtf8(selectedUtf16);
 }
 
+std::wstring ParagraphComponentView::AttachmentText(facebook::react::Tag tag) const noexcept {
+  for (const auto &child : Children()) {
+    if (child.Tag() != tag) {
+      continue;
+    }
+    if (auto view = child.try_as<ViewComponentView>()) {
+      if (const auto &props = view->viewProps()) {
+        return ::Microsoft::Common::Unicode::Utf8ToUtf16(props->accessibilityLabel);
+      }
+    }
+    break;
+  }
+  return {};
+}
+
+int32_t ParagraphComponentView::TextLength() const noexcept {
+  return static_cast<int32_t>(
+      facebook::react::WindowsTextLayoutManager::GetTransformedText(m_attributedStringBox).size());
+}
+
+namespace {
+
+constexpr std::string_view TextSelectionScopeNativeId = "text-selection-scope";
+
+void CollectSelectableParagraphs(
+    const winrt::Microsoft::ReactNative::ComponentView &view,
+    std::vector<winrt::com_ptr<ParagraphComponentView>> &paragraphs) noexcept {
+  for (const auto &child :
+       winrt::get_self<winrt::Microsoft::ReactNative::implementation::ComponentView>(view)->Children()) {
+    if (auto paragraph = child.try_as<ParagraphComponentView>()) {
+      if (paragraph->paragraphProps().isSelectable) {
+        paragraphs.push_back(std::move(paragraph));
+      }
+    } else {
+      CollectSelectableParagraphs(child, paragraphs);
+    }
+  }
+}
+
+// Whether two paragraphs sit side by side, as table cells do, rather than one under the other.
+// Both are measured from the same root point, which cancels the scrolling and the mirrored chat
+// list between them.
+bool AreSideBySide(const ParagraphComponentView &first, const ParagraphComponentView &second) noexcept {
+  const auto firstOrigin = first.rootToLocal({0, 0});
+  const auto secondOrigin = second.rootToLocal({0, 0});
+  const float firstHeight = first.layoutMetrics().frame.size.height;
+  const float secondHeight = second.layoutMetrics().frame.size.height;
+  // the second paragraph's top in the first one's coordinates
+  const float secondTop = firstOrigin.y - secondOrigin.y;
+  const float overlap = std::min(firstHeight, secondTop + secondHeight) - std::max(0.0f, secondTop);
+  return overlap > 0.5f * std::min(firstHeight, secondHeight);
+}
+
+} // namespace
+
+std::vector<winrt::com_ptr<ParagraphComponentView>> ParagraphComponentView::SelectionScopeParagraphs()
+    const noexcept {
+  std::vector<winrt::com_ptr<ParagraphComponentView>> paragraphs;
+  for (auto view = Parent(); view;) {
+    auto self = winrt::get_self<winrt::Microsoft::ReactNative::implementation::ComponentView>(view);
+    if (auto props = self->props(); props && props->nativeId == TextSelectionScopeNativeId) {
+      CollectSelectableParagraphs(view, paragraphs);
+      break;
+    }
+    view = self->Parent();
+  }
+  return paragraphs;
+}
+
+void ParagraphComponentView::SetSelectionRange(int32_t start, int32_t end) noexcept {
+  const int32_t selStart = std::min(start, end);
+  const int32_t selEnd = std::max(start, end);
+  if (m_selectionStart == selStart && m_selectionEnd == selEnd) {
+    return;
+  }
+  m_selectionStart = selStart;
+  m_selectionEnd = selEnd;
+  if (m_textLayout) {
+    DrawText();
+  } else {
+    m_requireRedraw = true;
+  }
+}
+
+bool ParagraphComponentView::ExtendSelectionAcrossParagraphs(
+    const winrt::Microsoft::ReactNative::Composition::Input::PointerRoutedEventArgs &args) noexcept {
+  auto root = rootComponentView();
+  if (!root || !m_selectionStart) {
+    return false;
+  }
+
+  // Collected on every move: a reply still streaming in mounts new paragraphs during the drag.
+  const auto paragraphs = SelectionScopeParagraphs();
+  if (paragraphs.size() < 2) {
+    return false;
+  }
+
+  // The drag ends in the paragraph nearest the pointer, so the gaps between blocks, cell padding
+  // and table borders all belong to some paragraph.
+  constexpr size_t npos = static_cast<size_t>(-1);
+  size_t anchorIndex = npos;
+  size_t focusIndex = npos;
+  facebook::react::Point focusPoint{};
+  float nearest = std::numeric_limits<float>::max();
+  for (size_t i = 0; i < paragraphs.size(); i++) {
+    const auto &paragraph = paragraphs[i];
+    if (paragraph.get() == this) {
+      anchorIndex = i;
+    }
+    const auto position = args.GetCurrentPoint(static_cast<int32_t>(paragraph->Tag())).Position();
+    const auto size = paragraph->m_layoutMetrics.frame.size;
+    const float dx = std::max({0.0f, -position.X, position.X - size.width});
+    const float dy = std::max({0.0f, -position.Y, position.Y - size.height});
+    const float distance = dx * dx + dy * dy;
+    if (distance < nearest) {
+      nearest = distance;
+      focusIndex = i;
+      focusPoint = {position.X, position.Y};
+    }
+  }
+  if (anchorIndex == npos || focusIndex == npos) {
+    return false;
+  }
+
+  std::vector<::Microsoft::ReactNative::ReactTaggedView> selected;
+  const size_t first = std::min(anchorIndex, focusIndex);
+  const size_t last = std::max(anchorIndex, focusIndex);
+  const bool forward = focusIndex > anchorIndex;
+
+  if (focusIndex != anchorIndex) {
+    // This paragraph: from where the drag began to the edge it left by. The start keeps the
+    // anchor while dragging, as in a drag that stays inside.
+    const int32_t oldStart = *m_selectionStart;
+    const int32_t oldEnd = m_selectionEnd.value_or(oldStart);
+    if (m_isWordSelecting) {
+      m_selectionStart = forward ? m_wordAnchorStart : 0;
+      m_selectionEnd = forward ? TextLength() : m_wordAnchorEnd;
+    } else {
+      m_selectionEnd = forward ? TextLength() : 0;
+    }
+    if (m_selectionStart != oldStart || m_selectionEnd != oldEnd) {
+      DrawText();
+    }
+
+    for (size_t i = first; i <= last; i++) {
+      const auto &paragraph = paragraphs[i];
+      if (i == focusIndex) {
+        const int32_t length = paragraph->TextLength();
+        const int32_t position =
+            paragraph->GetClampedTextPosition(focusPoint).value_or(forward ? length : 0);
+        paragraph->SetSelectionRange(forward ? 0 : position, forward ? position : length);
+      } else if (i != anchorIndex) {
+        paragraph->SetSelectionRange(0, paragraph->TextLength());
+      }
+      selected.emplace_back(*paragraph);
+    }
+  } else {
+    selected.emplace_back(*get_strong());
+  }
+
+  // Paragraphs the drag has moved back out of.
+  for (const auto &taggedView : root->ViewsWithTextSelection()) {
+    const auto tag = taggedView.Tag();
+    if (tag == Tag() ||
+        std::any_of(selected.begin(), selected.end(), [tag](const auto &view) { return view.Tag() == tag; })) {
+      continue;
+    }
+    if (auto view = taggedView.view()) {
+      if (auto paragraph = view.try_as<ParagraphComponentView>()) {
+        paragraph->ClearSelection();
+      }
+    }
+  }
+  root->SetViewsWithTextSelection(std::move(selected));
+
+  return focusIndex != anchorIndex;
+}
+
+bool ParagraphComponentView::SelectAllInScope() noexcept {
+  auto root = rootComponentView();
+  const auto paragraphs = SelectionScopeParagraphs();
+  if (!root || paragraphs.size() < 2) {
+    return false;
+  }
+
+  root->ClearCurrentTextSelection();
+  std::vector<::Microsoft::ReactNative::ReactTaggedView> selected;
+  for (const auto &paragraph : paragraphs) {
+    paragraph->SetSelectionRange(0, paragraph->TextLength());
+    selected.emplace_back(*paragraph);
+  }
+  root->SetViewsWithTextSelection(std::move(selected));
+  return true;
+}
+
+std::string ParagraphComponentView::GetSelectionText() const noexcept {
+  std::vector<winrt::com_ptr<ParagraphComponentView>> paragraphs;
+  bool partOfSelection = false;
+  if (auto root = rootComponentView()) {
+    for (const auto &taggedView : root->ViewsWithTextSelection()) {
+      partOfSelection = partOfSelection || taggedView.Tag() == Tag();
+      if (auto view = taggedView.view()) {
+        if (auto paragraph = view.try_as<ParagraphComponentView>()) {
+          paragraphs.push_back(std::move(paragraph));
+        }
+      }
+    }
+  }
+  if (!partOfSelection || paragraphs.size() < 2) {
+    return GetSelectedText();
+  }
+
+  std::string text;
+  const ParagraphComponentView *previous = nullptr;
+  for (const auto &paragraph : paragraphs) {
+    const std::string part = paragraph->GetSelectedText();
+    if (part.empty()) {
+      continue;
+    }
+    if (previous) {
+      text += AreSideBySide(*previous, *paragraph) ? "\t" : "\n";
+    }
+    text += part;
+    previous = paragraph.get();
+  }
+  return text;
+}
+
 void ParagraphComponentView::CopySelectionToClipboard() noexcept {
-  const std::string selectedText = GetSelectedText();
+  const std::string selectedText = GetSelectionText();
   if (selectedText.empty()) {
     return;
   }
 
-  // Convert UTF-8 to wide string for Windows clipboard
-  const std::wstring wideText = ::Microsoft::Common::Unicode::Utf8ToUtf16(selectedText);
+  // Convert UTF-8 to wide string for Windows clipboard, with the line ends Windows apps expect
+  std::wstring wideText;
+  for (const wchar_t ch : ::Microsoft::Common::Unicode::Utf8ToUtf16(selectedText)) {
+    if (ch == L'\n' && (wideText.empty() || wideText.back() != L'\r')) {
+      wideText += L'\r';
+    }
+    wideText += ch;
+  }
 
   winrt::Windows::ApplicationModel::DataTransfer::DataPackage dataPackage;
   dataPackage.SetText(wideText);
@@ -849,7 +1122,7 @@ void ParagraphComponentView::ShowContextMenu() noexcept {
     return;
   }
 
-  const bool hasSelection = (m_selectionStart && m_selectionEnd && *m_selectionStart != *m_selectionEnd);
+  const bool hasSelection = !GetSelectionText().empty();
   const std::wstring utf16Text{facebook::react::WindowsTextLayoutManager::GetTransformedText(m_attributedStringBox)};
   const bool hasText = !utf16Text.empty();
 
@@ -869,7 +1142,7 @@ void ParagraphComponentView::ShowContextMenu() noexcept {
   if (cmd == 1) {
     // Copy
     CopySelectionToClipboard();
-  } else if (cmd == 2) {
+  } else if (cmd == 2 && !SelectAllInScope()) {
     SetSelection(0, static_cast<int32_t>(utf16Text.length()));
     DrawText();
   }
@@ -885,7 +1158,8 @@ void ParagraphComponentView::OnKeyDown(
 
   // Handle Ctrl+C for copy
   if (isCtrlDown && args.Key() == winrt::Windows::System::VirtualKey::C) {
-    if (m_selectionStart && m_selectionEnd && *m_selectionStart != *m_selectionEnd) {
+    // The part in this paragraph can be empty while the selection runs on through others.
+    if (!GetSelectionText().empty()) {
       CopySelectionToClipboard();
       args.Handled(true);
       return;
@@ -895,6 +1169,10 @@ void ParagraphComponentView::OnKeyDown(
   // Handle Ctrl+A for select all
   if (isCtrlDown && args.Key() == winrt::Windows::System::VirtualKey::A) {
     const std::wstring utf16Text{facebook::react::WindowsTextLayoutManager::GetTransformedText(m_attributedStringBox)};
+    if (SelectAllInScope()) {
+      args.Handled(true);
+      return;
+    }
     if (!utf16Text.empty()) {
       if (auto root = rootComponentView()) {
         root->ClearCurrentTextSelection();

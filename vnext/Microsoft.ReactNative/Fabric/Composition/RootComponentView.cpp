@@ -419,17 +419,31 @@ HWND RootComponentView::GetHwndForParenting() noexcept {
 }
 
 void RootComponentView::ClearCurrentTextSelection() noexcept {
-  if (auto view = m_viewWithTextSelection.view()) {
-    if (auto paragraphView = view.try_as<ParagraphComponentView>()) {
-      paragraphView->ClearSelection();
+  // Taken first: clearing a paragraph redraws it, and nothing it does may see a half-cleared list.
+  const auto views = std::move(m_viewsWithTextSelection);
+  m_viewsWithTextSelection.clear();
+  for (const auto &taggedView : views) {
+    if (auto view = taggedView.view()) {
+      if (auto paragraphView = view.try_as<ParagraphComponentView>()) {
+        paragraphView->ClearSelection();
+      }
     }
   }
-  m_viewWithTextSelection =
-      ::Microsoft::ReactNative::ReactTaggedView{winrt::Microsoft::ReactNative::ComponentView{nullptr}};
 }
 
 void RootComponentView::SetViewWithTextSelection(const winrt::Microsoft::ReactNative::ComponentView &view) noexcept {
-  m_viewWithTextSelection = ::Microsoft::ReactNative::ReactTaggedView{view};
+  m_viewsWithTextSelection.clear();
+  m_viewsWithTextSelection.emplace_back(view);
+}
+
+void RootComponentView::SetViewsWithTextSelection(
+    std::vector<::Microsoft::ReactNative::ReactTaggedView> &&views) noexcept {
+  m_viewsWithTextSelection = std::move(views);
+}
+
+const std::vector<::Microsoft::ReactNative::ReactTaggedView> &RootComponentView::ViewsWithTextSelection()
+    const noexcept {
+  return m_viewsWithTextSelection;
 }
 
 } // namespace winrt::Microsoft::ReactNative::Composition::implementation

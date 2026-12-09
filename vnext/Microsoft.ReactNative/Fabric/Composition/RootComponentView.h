@@ -91,6 +91,9 @@ struct RootComponentView : RootComponentViewT<RootComponentView, ViewComponentVi
 
   void ClearCurrentTextSelection() noexcept;
   void SetViewWithTextSelection(const winrt::Microsoft::ReactNative::ComponentView &view) noexcept;
+  // A selection dragged across several paragraphs: every paragraph painting part of it, in reading order.
+  void SetViewsWithTextSelection(std::vector<::Microsoft::ReactNative::ReactTaggedView> &&views) noexcept;
+  const std::vector<::Microsoft::ReactNative::ReactTaggedView> &ViewsWithTextSelection() const noexcept;
 
   winrt::Microsoft::ReactNative::FocusState focusState() const noexcept;
 
@@ -107,8 +110,7 @@ struct RootComponentView : RootComponentViewT<RootComponentView, ViewComponentVi
   bool m_visualAddedToIsland{false};
   bool m_useKeyboardForProgrammaticFocus{true};
 
-  ::Microsoft::ReactNative::ReactTaggedView m_viewWithTextSelection{
-      winrt::Microsoft::ReactNative::ComponentView{nullptr}};
+  std::vector<::Microsoft::ReactNative::ReactTaggedView> m_viewsWithTextSelection;
 };
 
 } // namespace winrt::Microsoft::ReactNative::Composition::implementation
