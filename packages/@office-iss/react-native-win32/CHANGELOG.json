@@ -2,6 +2,33 @@
   "name": "@office-iss/react-native-win32",
   "entries": [
     {
+      "date": "Wed, 09 Dec 2026 00:01:36 GMT",
+      "version": "0.0.0-canary.317",
+      "tag": "@office-iss/react-native-win32_v0.0.0-canary.317",
+      "comments": {
+        "prerelease": [
+          {
+            "author": "30809111+acoates-ms@users.noreply.github.com",
+            "package": "@office-iss/react-native-win32",
+            "commit": "22402f4076773b0b12265ff00cef1f88d35f701d",
+            "comment": "Update to TypeScript 6, and remove ButtonWin32, and PersonaCoin"
+          },
+          {
+            "author": "anuagra@microsoft.com",
+            "package": "@office-iss/react-native-win32",
+            "commit": "22402f4076773b0b12265ff00cef1f88d35f701d",
+            "comment": "Integrate React Native November 23, 2026 nightly (0.90.0-nightly-20261123-3f00329b5)."
+          },
+          {
+            "author": "beachball",
+            "package": "@office-iss/react-native-win32",
+            "comment": "Bump react-native-platform-override to v0.0.0-canary.1026",
+            "commit": "not available"
+          }
+        ]
+      }
+    },
+    {
       "date": "Thu, 19 Nov 2026 22:06:43 GMT",
       "version": "0.0.0-canary.316",
       "tag": "@office-iss/react-native-win32_v0.0.0-canary.316",

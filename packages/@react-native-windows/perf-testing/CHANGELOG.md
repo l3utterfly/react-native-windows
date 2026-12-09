@@ -1,8 +1,17 @@
 # Change Log - @react-native-windows/perf-testing
 
-<!-- This log was last generated on Thu, 19 Nov 2026 22:06:43 GMT and should not be manually modified. -->
+<!-- This log was last generated on Wed, 09 Dec 2026 00:01:35 GMT and should not be manually modified. -->
 
 <!-- Start content -->
+
+## 0.0.0-canary.1044
+
+Wed, 09 Dec 2026 00:01:35 GMT
+
+### Changes
+
+- Integrate React Native November 23, 2026 nightly (0.90.0-nightly-20261123-3f00329b5). (anuagra@microsoft.com)
+- Update to TypeScript 6 (30809111+acoates-ms@users.noreply.github.com)
 
 ## 0.0.0-canary.1043
 
