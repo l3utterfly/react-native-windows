@@ -238,6 +238,14 @@ void ReactNativeIsland::InternalRootVisual(
 void ReactNativeIsland::AddRenderedVisual(
     const winrt::Microsoft::ReactNative::Composition::Experimental::IVisual &visual) noexcept {
   assert(!m_hasRenderedVisual);
+  // [Layla] A portal's island is started from its constructor, before anyone has asked for the
+  // ContentIsland, and the root visual is only created with it.
+  if (!m_rootVisual) {
+    Island();
+  }
+  if (!m_rootVisual) {
+    return; // the compositor is closed
+  }
   InternalRootVisual().InsertAt(visual, 0);
   m_hasRenderedVisual = true;
 
