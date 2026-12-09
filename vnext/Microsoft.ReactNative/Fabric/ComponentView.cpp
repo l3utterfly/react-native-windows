@@ -362,6 +362,22 @@ facebook::react::Point ComponentView::getClientOffset() const noexcept {
   return {};
 }
 
+facebook::react::Point ComponentView::rootToLocal(facebook::react::Point pt) const noexcept {
+  if (m_parent) {
+    auto parent = winrt::get_self<winrt::Microsoft::ReactNative::implementation::ComponentView>(m_parent);
+    pt = parent->localToContent(parent->rootToLocal(pt));
+  }
+  return parentToLocal(pt);
+}
+
+facebook::react::Point ComponentView::parentToLocal(facebook::react::Point pt) const noexcept {
+  return {pt.x - m_layoutMetrics.frame.origin.x, pt.y - m_layoutMetrics.frame.origin.y};
+}
+
+facebook::react::Point ComponentView::localToContent(facebook::react::Point pt) const noexcept {
+  return pt;
+}
+
 void ComponentView::onLostFocus(
     const winrt::Microsoft::ReactNative::Composition::Input::RoutedEventArgs &args) noexcept {
   m_lostFocusEvent(*this, args);

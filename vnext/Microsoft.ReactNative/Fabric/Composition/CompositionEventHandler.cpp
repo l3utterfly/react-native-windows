@@ -1098,12 +1098,9 @@ void CompositionEventHandler::getTargetPointerArgs(
     tag = m_pointerCapturingComponentTag;
 
     auto targetComponentView = fabricuiManager->GetViewRegistry().componentViewDescriptorWithTag(tag).view;
-    auto clientRect = winrt::get_self<winrt::Microsoft::ReactNative::implementation::ComponentView>(targetComponentView)
-                          ->getClientRect();
-    if (auto strongRootView = m_wkRootView.get()) {
-      ptLocal.x = ptScaled.x - (clientRect.left / strongRootView.ScaleFactor());
-      ptLocal.y = ptScaled.y - (clientRect.top / strongRootView.ScaleFactor());
-    }
+    // Same mapping hitTest applies on the way down (offsets, scroll positions and transforms), from the same point.
+    ptLocal = winrt::get_self<winrt::Microsoft::ReactNative::implementation::ComponentView>(targetComponentView)
+                  ->rootToLocal(ptScaled);
   } else {
     tag = rootView->hitTest(ptScaled, ptLocal);
   }

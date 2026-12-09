@@ -202,6 +202,7 @@ struct PointerPoint : PointerPointT<PointerPoint> {
   winrt::Microsoft::ReactNative::Composition::Input::PointerPoint GetOffsetPoint(
       const winrt::Windows::Foundation::Point &offset) const noexcept;
   winrt::Microsoft::UI::Input::PointerPoint Inner() const noexcept;
+  float ScaleFactor() const noexcept;
 
  private:
   bool IsPointerMessage(uint32_t message) const noexcept;

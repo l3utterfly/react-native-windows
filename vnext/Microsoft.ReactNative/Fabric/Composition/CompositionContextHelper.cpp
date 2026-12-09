@@ -852,8 +852,12 @@ struct CompScrollerVisual : winrt::implements<
       m_visualInteractionSource.PositionYSourceMode(
           m_horizontal ? TTypeRedirects::InteractionSourceMode::Disabled
                        : TTypeRedirects::InteractionSourceMode::EnabledWithInertia);
+      // The mouse wheel is never redirected: the tracker scrolls a fixed amount in the visual's units, which are
+      // physical pixels here, so at 200% display scale a notch moved only 24 DIPs. OnPointerWheelChanged scrolls a
+      // DPI-correct distance instead. Precision touchpads stay with the tracker for native panning and inertia.
       m_visualInteractionSource.ManipulationRedirectionMode(
-          TTypeRedirects::VisualInteractionSourceRedirectionMode::CapableTouchpadAndPointerWheel);
+          m_redirectTouchpad ? TTypeRedirects::VisualInteractionSourceRedirectionMode::CapableTouchpadOnly
+                             : TTypeRedirects::VisualInteractionSourceRedirectionMode::Off);
     } else {
       m_visualInteractionSource.PositionXSourceMode(TTypeRedirects::InteractionSourceMode::Disabled);
       m_visualInteractionSource.PositionYSourceMode(TTypeRedirects::InteractionSourceMode::Disabled);
@@ -911,6 +915,13 @@ struct CompScrollerVisual : winrt::implements<
   void ScrollEnabled(bool isScrollEnabled) noexcept {
     m_isScrollEnabled = isScrollEnabled;
     UpdateInteractionModes();
+  }
+
+  void RedirectTouchpad(bool enabled) noexcept {
+    if (m_redirectTouchpad != enabled) {
+      m_redirectTouchpad = enabled;
+      UpdateInteractionModes();
+    }
   }
 
   void SetDecelerationRate(winrt::Windows::Foundation::Numerics::float3 const &decelerationRate) noexcept {
@@ -1412,6 +1423,7 @@ struct CompScrollerVisual : winrt::implements<
   }
 
   bool m_isScrollEnabled{true};
+  bool m_redirectTouchpad{true};
   bool m_horizontal{false};
   bool m_snapToStart{true};
   bool m_snapToEnd{true};

@@ -217,6 +217,7 @@ struct ViewComponentView : public ViewComponentViewT<
       facebook::react::Point pt,
       facebook::react::Point &localPt,
       bool ignorePointerEvents = false) const noexcept override;
+  facebook::react::Point parentToLocal(facebook::react::Point pt) const noexcept override;
   const winrt::Microsoft::ReactNative::IComponentProps userProps(
       facebook::react::Props::Shared const &props) noexcept override;
   winrt::Microsoft::ReactNative::Composition::Experimental::IVisual Visual() const noexcept override;

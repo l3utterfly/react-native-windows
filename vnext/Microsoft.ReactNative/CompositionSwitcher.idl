@@ -106,6 +106,9 @@ enum SnapPointsAlignment {
 {
   void Brush(IBrush brush);
   void ScrollEnabled(Boolean isScrollEnabled);
+  // When false, precision touchpad pans are not redirected to the InteractionTracker (which scrolls in the
+  // visual's untransformed space) and arrive as pointer wheel events instead. The mouse wheel is never redirected.
+  void RedirectTouchpad(Boolean enabled);
   event Windows.Foundation.EventHandler<IScrollPositionChangedArgs> ScrollPositionChanged;
   event Windows.Foundation.EventHandler<IScrollPositionChangedArgs> ScrollBeginDrag;
   event Windows.Foundation.EventHandler<IScrollPositionChangedArgs> ScrollEndDrag;

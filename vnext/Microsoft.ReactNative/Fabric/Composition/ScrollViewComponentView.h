@@ -78,6 +78,7 @@ struct ScrollInteractionTrackerOwner : public winrt::implements<
   facebook::react::Tag hitTest(facebook::react::Point pt, facebook::react::Point &localPt, bool ignorePointerEvents)
       const noexcept override;
   facebook::react::Point getClientOffset() const noexcept override;
+  facebook::react::Point localToContent(facebook::react::Point pt) const noexcept override;
 
   void onThemeChanged() noexcept override;
   void OnPointerReleased(
@@ -89,6 +90,7 @@ struct ScrollInteractionTrackerOwner : public winrt::implements<
   void OnPointerWheelChanged(
       const winrt::Microsoft::ReactNative::Composition::Input::PointerRoutedEventArgs &args) noexcept override;
   void OnPointerCaptureLost() noexcept override;
+  void FinalizeUpdates(winrt::Microsoft::ReactNative::ComponentViewUpdateMask updateMask) noexcept override;
 
   void StartBringIntoView(winrt::Microsoft::ReactNative::implementation::BringIntoViewOptions &&args) noexcept override;
   virtual std::string DefaultControlType() const noexcept;
@@ -133,6 +135,14 @@ struct ScrollInteractionTrackerOwner : public winrt::implements<
  private:
   void updateDecelerationRate(float value) noexcept;
   void updateContentVisualSize() noexcept;
+  // True when the view is drawn mirrored on that axis (e.g. an inverted list's scaleY(-1)), so input given in screen
+  // directions (wheel, arrow keys) must be reversed to scroll the way the user sees it.
+  bool isFlippedVertically() const noexcept;
+  bool isFlippedHorizontally() const noexcept;
+  // The InteractionTracker handles redirected touchpad input without regard to transforms, so it only gets that
+  // input while the view is drawn unmirrored; otherwise OnPointerWheelChanged handles it. The mouse wheel always goes
+  // to OnPointerWheelChanged.
+  void updateTouchpadRedirection() noexcept;
   bool scrollToEnd(bool animate) noexcept;
   bool scrollToStart(bool animate) noexcept;
   bool scrollDown(float delta, bool animate) noexcept;

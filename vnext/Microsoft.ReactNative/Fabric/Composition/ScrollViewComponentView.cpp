@@ -964,26 +964,34 @@ void ScrollViewComponentView::onThemeChanged() noexcept {
 void ScrollViewComponentView::OnPointerWheelChanged(
     const winrt::Microsoft::ReactNative::Composition::Input::PointerRoutedEventArgs &args) noexcept {
   auto ppp = args.GetCurrentPoint(-1).Properties();
+  const bool horizontal = ppp.IsHorizontalMouseWheel();
   auto delta = static_cast<float>(ppp.MouseWheelDelta());
-  if (ppp.IsHorizontalMouseWheel()) {
-    if (delta > 0) {
-      if (scrollLeft(delta * m_layoutMetrics.pointScaleFactor, true)) {
-        args.Handled(true);
-      }
-    } else if (delta < 0) {
-      if (scrollRight(-delta * m_layoutMetrics.pointScaleFactor, true)) {
-        args.Handled(true);
-      }
+  if (horizontal ? isFlippedHorizontally() : isFlippedVertically()) {
+    delta = -delta;
+  }
+
+  // Convert the wheel delta (WHEEL_DELTA = 120 per notch) to physical pixels: the user's lines per notch times a
+  // DIP-sized line, scaled by the display scale factor, since this tree is laid out in physical pixels.
+  const float lines = wheelLinesPerNotch(horizontal);
+  const float viewport = horizontal ? m_layoutMetrics.frame.size.width : m_layoutMetrics.frame.size.height;
+  const float dipsPerNotch = lines < 0 ? viewport : lines * c_wheelLineDelta;
+  const float distance = std::abs(delta) / WHEEL_DELTA * dipsPerNotch * m_layoutMetrics.pointScaleFactor;
+
+  // Whole notches animate briefly. Fractional deltas come from precision touchpads (on mirrored lists, where
+  // they are not redirected to the tracker) and free-spinning wheels; they arrive at input rate and follow
+  // the fingers directly.
+  const bool animate = static_cast<int>(delta) % WHEEL_DELTA == 0 &&
+      args.Pointer().PointerDeviceType() != winrt::Microsoft::ReactNative::Composition::Input::PointerDeviceType::Touchpad;
+
+  if (distance > 0) {
+    bool handled = false;
+    if (horizontal) {
+      handled = delta > 0 ? scrollLeft(distance, animate) : scrollRight(distance, animate);
+    } else {
+      handled = delta > 0 ? scrollUp(distance, animate) : scrollDown(distance, animate);
     }
-  } else {
-    if (delta > 0) {
-      if (scrollUp(delta * m_layoutMetrics.pointScaleFactor, true)) {
-        args.Handled(true);
-      }
-    } else if (delta < 0) {
-      if (scrollDown(-delta * m_layoutMetrics.pointScaleFactor, true)) {
-        args.Handled(true);
-      }
+    if (handled) {
+      args.Handled(true);
     }
   }
   Super::OnPointerWheelChanged(args);
@@ -1009,6 +1017,8 @@ void ScrollViewComponentView::OnPointerReleased(
 
 void ScrollViewComponentView::OnPointerMoved(
     const winrt::Microsoft::ReactNative::Composition::Input::PointerRoutedEventArgs &args) noexcept {
+  // Also catches mirroring from an ancestor's transform, before touchpad input can arrive.
+  updateTouchpadRedirection();
   m_verticalScrollbarComponent->OnPointerMoved(args);
   m_horizontalScrollbarComponent->OnPointerMoved(args);
   Super::OnPointerMoved(args);
@@ -1022,30 +1032,33 @@ void ScrollViewComponentView::OnPointerCaptureLost() noexcept {
 
 void ScrollViewComponentView::OnKeyDown(
     const winrt::Microsoft::ReactNative::Composition::Input::KeyRoutedEventArgs &args) noexcept {
+  // Keys name screen directions; on a mirrored axis they map to the opposite scroll direction.
+  const bool flippedY = isFlippedVertically();
+  const bool flippedX = isFlippedHorizontally();
   switch (args.Key()) {
     case winrt::Windows::System::VirtualKey::End:
-      args.Handled(scrollToEnd(true));
+      args.Handled(flippedY ? scrollToStart(true) : scrollToEnd(true));
       break;
     case winrt::Windows::System::VirtualKey::Home:
-      args.Handled(scrollToStart(true));
+      args.Handled(flippedY ? scrollToEnd(true) : scrollToStart(true));
       break;
     case winrt::Windows::System::VirtualKey::PageDown:
-      args.Handled(pageDown(true));
+      args.Handled(flippedY ? pageUp(true) : pageDown(true));
       break;
     case winrt::Windows::System::VirtualKey::PageUp:
-      args.Handled(pageUp(true));
+      args.Handled(flippedY ? pageDown(true) : pageUp(true));
       break;
     case winrt::Windows::System::VirtualKey::Up:
-      args.Handled(lineUp(false));
+      args.Handled(flippedY ? lineDown(false) : lineUp(false));
       break;
     case winrt::Windows::System::VirtualKey::Down:
-      args.Handled(lineDown(false));
+      args.Handled(flippedY ? lineUp(false) : lineDown(false));
       break;
     case winrt::Windows::System::VirtualKey::Left:
-      args.Handled(lineLeft(false));
+      args.Handled(flippedX ? lineRight(false) : lineLeft(false));
       break;
     case winrt::Windows::System::VirtualKey::Right:
-      args.Handled(lineRight(false));
+      args.Handled(flippedX ? lineLeft(false) : lineRight(false));
       break;
   }
 
@@ -1426,11 +1439,9 @@ facebook::react::Tag ScrollViewComponentView::hitTest(
     facebook::react::Point pt,
     facebook::react::Point &localPt,
     bool ignorePointerEvents) const noexcept {
-  facebook::react::Point ptViewport{pt.x - m_layoutMetrics.frame.origin.x, pt.y - m_layoutMetrics.frame.origin.y};
+  facebook::react::Point ptViewport = parentToLocal(pt);
 
-  facebook::react::Point ptContent{
-      ptViewport.x + m_scrollVisual.ScrollPosition().x / m_layoutMetrics.pointScaleFactor,
-      ptViewport.y + m_scrollVisual.ScrollPosition().y / m_layoutMetrics.pointScaleFactor};
+  facebook::react::Point ptContent = localToContent(ptViewport);
 
   facebook::react::Tag targetTag = -1;
 
@@ -1450,6 +1461,37 @@ facebook::react::Tag ScrollViewComponentView::hitTest(
   }
 
   return -1;
+}
+
+facebook::react::Point ScrollViewComponentView::localToContent(facebook::react::Point pt) const noexcept {
+  return {
+      pt.x + m_scrollVisual.ScrollPosition().x / m_layoutMetrics.pointScaleFactor,
+      pt.y + m_scrollVisual.ScrollPosition().y / m_layoutMetrics.pointScaleFactor};
+}
+
+// A step down/right on screen maps to a step up/left in local coordinates when this view or an ancestor mirrors it.
+bool ScrollViewComponentView::isFlippedVertically() const noexcept {
+  return rootToLocal({0, 1}).y < rootToLocal({0, 0}).y;
+}
+
+bool ScrollViewComponentView::isFlippedHorizontally() const noexcept {
+  return rootToLocal({1, 0}).x < rootToLocal({0, 0}).x;
+}
+
+void ScrollViewComponentView::updateTouchpadRedirection() noexcept {
+  if (!m_scrollVisual) {
+    return;
+  }
+  const bool flipped =
+      std::static_pointer_cast<const facebook::react::ScrollViewProps>(viewProps())->horizontal
+      ? isFlippedHorizontally()
+      : isFlippedVertically();
+  m_scrollVisual.RedirectTouchpad(!flipped);
+}
+
+void ScrollViewComponentView::FinalizeUpdates(winrt::Microsoft::ReactNative::ComponentViewUpdateMask updateMask) noexcept {
+  Super::FinalizeUpdates(updateMask);
+  updateTouchpadRedirection();
 }
 
 facebook::react::Point ScrollViewComponentView::getClientOffset() const noexcept {

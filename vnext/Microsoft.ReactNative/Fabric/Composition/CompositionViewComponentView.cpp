@@ -1100,8 +1100,12 @@ void ComponentView::EnsureTransformMatrixFacade() noexcept {
           winrt::Microsoft::ReactNative::Composition::Experimental::CompositionContextHelper::InnerCompositor(
               m_compContext)) {
     // TODO cache expression instead of creating new ones all the time
+    // BaseViewProps::resolveTransform returns a matrix relative to the view's center (transformOrigin offsets are
+    // measured from the center too), matching iOS/Android, which pivot around the center natively. TransformMatrix
+    // pivots around the visual's top-left, so move the center to the origin around the transform. Reading PS.center
+    // live keeps the pivot correct when the view is resized without its transform prop changing.
     auto expression = compositor.CreateExpressionAnimation(
-        L"Matrix4x4.CreateFromScale(PS.dpiScale3Inv) * Matrix4x4.CreateFromTranslation(PS.translation) * PS.transform * Matrix4x4.CreateFromScale(PS.dpiScale3)");
+        L"Matrix4x4.CreateFromTranslation(Vector3(0, 0, 0) - PS.center) * Matrix4x4.CreateFromScale(PS.dpiScale3Inv) * Matrix4x4.CreateFromTranslation(PS.translation) * PS.transform * Matrix4x4.CreateFromScale(PS.dpiScale3) * Matrix4x4.CreateFromTranslation(PS.center)");
     expression.SetReferenceParameter(L"PS", centerPointPropSet);
     winrt::Microsoft::ReactNative::Composition::Experimental::CompositionContextHelper::InnerVisual(OuterVisual())
         .StartAnimation(L"TransformMatrix", expression);
@@ -1300,11 +1304,37 @@ const winrt::Microsoft::ReactNative::IComponentProps ViewComponentView::userProp
   return abiViewProps.UserProps();
 }
 
+// Undoes the view's transform the way EnsureTransformMatrixFacade applies it: resolveTransform's matrix, pivoting
+// around the view's center. Only the 2D affine part is inverted; perspective and z are ignored for hit testing.
+facebook::react::Point ViewComponentView::parentToLocal(facebook::react::Point pt) const noexcept {
+  auto ptLocal = base_type::parentToLocal(pt);
+  if (!m_props || m_props->transform.operations.empty()) {
+    return ptLocal;
+  }
+
+  const auto transform = m_props->resolveTransform(m_layoutMetrics);
+  const auto a = transform.at(0, 0);
+  const auto b = transform.at(0, 1);
+  const auto c = transform.at(1, 0);
+  const auto d = transform.at(1, 1);
+  const auto det = a * d - b * c;
+  if (std::abs(det) < 1e-6f) {
+    // Collapsed on an axis: nothing is drawn, so nothing can be hit.
+    return {std::numeric_limits<facebook::react::Float>::quiet_NaN(),
+            std::numeric_limits<facebook::react::Float>::quiet_NaN()};
+  }
+
+  const facebook::react::Point center{m_layoutMetrics.frame.size.width / 2, m_layoutMetrics.frame.size.height / 2};
+  const auto x = ptLocal.x - center.x - transform.at(3, 0);
+  const auto y = ptLocal.y - center.y - transform.at(3, 1);
+  return {center.x + (d * x - c * y) / det, center.y + (a * y - b * x) / det};
+}
+
 facebook::react::Tag ViewComponentView::hitTest(
     facebook::react::Point pt,
     facebook::react::Point &localPt,
     bool ignorePointerEvents) const noexcept {
-  facebook::react::Point ptLocal{pt.x - m_layoutMetrics.frame.origin.x, pt.y - m_layoutMetrics.frame.origin.y};
+  facebook::react::Point ptLocal = parentToLocal(pt);
 
   facebook::react::Tag targetTag = -1;
 

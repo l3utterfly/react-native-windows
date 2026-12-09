@@ -3,6 +3,7 @@
 
 #pragma once
 #include "Composition.Input.h"
+#include <Fabric/Composition/RootComponentView.h>
 #include <Fabric/FabricUIManagerModule.h>
 #include <windowsx.h>
 #include <winrt/Windows.Devices.Input.h>
@@ -584,6 +585,10 @@ winrt::Microsoft::UI::Input::PointerPoint PointerPoint::Inner() const noexcept {
   return m_sysPointerPoint;
 }
 
+float PointerPoint::ScaleFactor() const noexcept {
+  return m_scaleFactor;
+}
+
 PointerRoutedEventArgs::PointerRoutedEventArgs(
     const winrt::Microsoft::ReactNative::ReactContext &context,
     facebook::react::Tag tag,
@@ -608,11 +613,21 @@ winrt::Microsoft::ReactNative::Composition::Input::PointerPoint PointerRoutedEve
   const auto &viewRegistry = fabricuiManager->GetViewRegistry();
   auto targetComponentViewDescriptor = viewRegistry.componentViewDescriptorWithTag(tag);
 
-  auto clientRect =
-      winrt::get_self<winrt::Microsoft::ReactNative::implementation::ComponentView>(targetComponentViewDescriptor.view)
-          ->getClientRect();
+  auto view =
+      winrt::get_self<winrt::Microsoft::ReactNative::implementation::ComponentView>(targetComponentViewDescriptor.view);
 
-  return m_pointerPoint.GetOffsetPoint({static_cast<float>(clientRect.left), static_cast<float>(clientRect.top)});
+  // Map the root-relative position the way hit testing does (layout offsets, scroll positions and transforms of the
+  // view and its ancestors), then express it as the offset GetOffsetPoint subtracts.
+  const auto rootPosition = m_pointerPoint.Position();
+  facebook::react::Point ptRoot{rootPosition.X, rootPosition.Y};
+  if (auto rootView = view->rootComponentView()) {
+    ptRoot += rootView->layoutMetrics().frame.origin;
+  }
+  const auto ptLocal = view->rootToLocal(ptRoot);
+  const auto scaleFactor = winrt::get_self<PointerPoint>(m_pointerPoint)->ScaleFactor();
+
+  return m_pointerPoint.GetOffsetPoint(
+      {(rootPosition.X - ptLocal.x) * scaleFactor, (rootPosition.Y - ptLocal.y) * scaleFactor});
 }
 
 winrt::Microsoft::ReactNative::Composition::Input::Pointer PointerRoutedEventArgs::Pointer() const noexcept {
