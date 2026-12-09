@@ -1556,10 +1556,22 @@ void ViewComponentView::updateChildrenClippingPath(
       m_childrenContainer.RelativeSizeWithOffset({0, 0}, {1, 1});
     }
 
-    // Clip children to view bounds using outer border radii (matches iOS default behavior)
+    // [Layla] Clip children to the border's inner edge (the padding box, as CSS and Android do), the same
+    // geometry BorderPrimitive draws the inside of a rounded border with. The children container sits above the
+    // border visuals, so clipping to the outer radii let a child that fills the view paint its square corner over
+    // the border's inner curve: the border looked cut off at every rounded corner.
     auto borderMetrics = BorderPrimitive::resolveAndAlignBorderMetrics(layoutMetrics, viewProps);
+    const auto &borderWidths = borderMetrics.borderWidths;
+    const float innerLeft = std::min(borderWidths.left, viewWidth);
+    const float innerTop = std::min(borderWidths.top, viewHeight);
     winrt::com_ptr<ID2D1PathGeometry> pathGeometry = BorderPrimitive::GenerateRoundedRectPathGeometry(
-        m_compContext, borderMetrics.borderRadii, {0, 0, 0, 0}, {0, 0, viewWidth, viewHeight});
+        m_compContext,
+        borderMetrics.borderRadii,
+        {borderWidths.left, borderWidths.top, borderWidths.right, borderWidths.bottom},
+        {innerLeft,
+         innerTop,
+         std::max(innerLeft, viewWidth - borderWidths.right),
+         std::max(innerTop, viewHeight - borderWidths.bottom)});
 
     m_childrenContainer.as<::Microsoft::ReactNative::Composition::Experimental::IVisualInterop>()->SetClippingPath(
         pathGeometry.get());
