@@ -22,6 +22,7 @@ import View from '../../Components/View/View';
 import {type AccessibilityProps} from '../../Components/View/ViewAccessibility';
 import {PressabilityDebugView} from '../../Pressability/PressabilityDebug';
 import usePressability from '../../Pressability/usePressability';
+import useMergeRefs from '../../Utilities/useMergeRefs'; // Windows
 import {type ViewStyleProp} from '../../StyleSheet/StyleSheet';
 import * as React from 'react';
 import {cloneElement, useMemo} from 'react';
@@ -262,6 +263,8 @@ const TouchableWithoutFeedback: React.AbstractComponent<
   const eventHandlers = usePressability(pressabilityConfig);
 
   const element = React.Children.only<$FlowFixMe>(props.children);
+  // Keep the child's own ref: cloneElement replaces it when given `ref`.
+  const mergedRef = useMergeRefs(element.props.ref, ref);
   const children: Array<React.Node> = [element.props.children];
   const ariaLive = props['aria-live'];
 
@@ -323,7 +326,7 @@ const TouchableWithoutFeedback: React.AbstractComponent<
   }
 
   // $FlowFixMe[incompatible-type]
-  return cloneElement(element, {...elementProps, ref}, ...children);
+  return cloneElement(element, {...elementProps, ref: mergedRef}, ...children);
 });
 
 export default TouchableWithoutFeedback;
