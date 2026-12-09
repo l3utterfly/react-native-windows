@@ -310,12 +310,16 @@ struct CompTextHost : public winrt::implements<CompTextHost, ITextHost> {
       return E_FAIL;
     *prc = m_outer->getClientRect();
 
+    // The text area is the frame minus its padding: move the top-left corner in and pull the
+    // bottom-right corner back, rather than shifting the whole frame by the leading inset.
     prc->top += m_outer->m_contentOffsetPx.y;
-    prc->bottom += m_outer->m_contentOffsetPx.y -
+    prc->bottom -=
         static_cast<LONG>(m_outer->m_layoutMetrics.contentInsets.bottom * m_outer->m_layoutMetrics.pointScaleFactor);
     prc->left += m_outer->m_contentOffsetPx.x;
-    prc->right += m_outer->m_contentOffsetPx.x -
+    prc->right -=
         static_cast<LONG>(m_outer->m_layoutMetrics.contentInsets.right * m_outer->m_layoutMetrics.pointScaleFactor);
+    prc->bottom = std::max(prc->bottom, prc->top);
+    prc->right = std::max(prc->right, prc->left);
 
     return S_OK;
   }
@@ -1751,8 +1755,10 @@ winrt::com_ptr<::IDWriteTextLayout> WindowsTextInputComponentView::CreatePlaceho
   attributedString.appendFragment(std::move(fragment1));
 
   facebook::react::LayoutConstraints constraints;
-  constraints.maximumSize.width = static_cast<FLOAT>(m_imgWidth);
-  constraints.maximumSize.height = static_cast<FLOAT>(m_imgHeight);
+  // The layout is in DIPs and drawn at the content offset, so wrap it to the content box.
+  const auto contentSize = m_layoutMetrics.getContentFrame().size;
+  constraints.maximumSize.width = std::max(0.0f, static_cast<FLOAT>(contentSize.width));
+  constraints.maximumSize.height = std::max(0.0f, static_cast<FLOAT>(contentSize.height));
 
   facebook::react::WindowsTextLayoutManager::GetTextLayout(
       facebook::react::AttributedStringBox(attributedString), {} /*TODO*/, constraints, textLayout);
@@ -1804,11 +1810,17 @@ void WindowsTextInputComponentView::DrawText() noexcept {
       d2dDeviceContext->Clear(D2D1::ColorF(D2D1::ColorF::Black, 0.0f));
       assert(d2dDeviceContext->GetUnitMode() == D2D1_UNIT_MODE_DIPS);
 
+      // Lay the text out inside the padding box. Using the full frame size from the leading inset
+      // wrapped text past the trailing padding and clipped it at the view's edge.
       RECTL rc{
           offset.x + m_contentOffsetPx.x,
           offset.y + m_contentOffsetPx.y,
-          offset.x + m_contentOffsetPx.x + static_cast<LONG>(m_imgWidth),
-          offset.y + m_contentOffsetPx.y + static_cast<LONG>(m_imgHeight)};
+          offset.x + static_cast<LONG>(m_imgWidth) -
+              static_cast<LONG>(m_layoutMetrics.contentInsets.right * m_layoutMetrics.pointScaleFactor),
+          offset.y + static_cast<LONG>(m_imgHeight) -
+              static_cast<LONG>(m_layoutMetrics.contentInsets.bottom * m_layoutMetrics.pointScaleFactor)};
+      rc.right = std::max(rc.right, rc.left);
+      rc.bottom = std::max(rc.bottom, rc.top);
 
       RECT rcClient{
           offset.x, offset.y, offset.x + static_cast<LONG>(m_imgWidth), offset.y + static_cast<LONG>(m_imgHeight)};
