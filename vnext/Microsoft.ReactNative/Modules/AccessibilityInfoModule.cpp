@@ -38,7 +38,12 @@ void AccessibilityInfo::isHighTextContrastEnabled(std::function<void(bool)> cons
 }
 
 void AccessibilityInfo::isTouchExplorationEnabled(std::function<void(bool)> const &onSuccess) noexcept {
-  onSuccess(UiaClientsAreListening());
+  // UiaClientsAreListening() is true whenever any UI Automation client is attached (password
+  // managers, IMEs, automation tools), so it made every app think a screen reader was on.
+  // Screen readers (Narrator, NVDA, JAWS) set SPI_SETSCREENREADER while they run.
+  BOOL screenReader = FALSE;
+  SystemParametersInfoW(SPI_GETSCREENREADER, 0, &screenReader, 0);
+  onSuccess(screenReader != FALSE);
 }
 
 void AccessibilityInfo::setAccessibilityFocus(double /*reactTag*/) noexcept {
