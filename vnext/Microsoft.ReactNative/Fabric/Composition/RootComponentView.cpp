@@ -116,6 +116,9 @@ void RootComponentView::SetFocusedComponent(
     m_focusState = focusState;
     auto args = winrt::make<winrt::Microsoft::ReactNative::implementation::GotFocusEventArgs>(value, direction);
     winrt::get_self<winrt::Microsoft::ReactNative::implementation::ComponentView>(value)->onGotFocus(args);
+  } else {
+    m_focusedComponent = nullptr;
+    m_focusState = winrt::Microsoft::ReactNative::FocusState::Unfocused;
   }
 }
 

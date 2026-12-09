@@ -467,8 +467,14 @@ void ComponentView::HandleCommand(const winrt::Microsoft::ReactNative::HandleCom
     return;
 
   auto commandName = args.CommandName();
-  if (commandName == L"focus") {
+  if (commandName == L"focus" || commandName == L"focusIfUnclaimed") {
     if (auto root = rootComponentView()) {
+      if (commandName == L"focusIfUnclaimed") {
+        const auto island = root->parentContentIsland();
+        if (root->GetFocusedComponent() || !island || !island.IsConnected() ||
+            !winrt::Microsoft::UI::Input::InputFocusController::GetForIsland(island).HasFocus())
+          return;
+      }
       root->TrySetFocusedComponent(
           *get_strong(),
           winrt::Microsoft::ReactNative::FocusNavigationDirection::None,
@@ -478,6 +484,8 @@ void ComponentView::HandleCommand(const winrt::Microsoft::ReactNative::HandleCom
   }
   if (commandName == L"blur") {
     if (auto root = rootComponentView()) {
+      if (root->GetFocusedComponent() != *this)
+        return;
       root->TrySetFocusedComponent(
           nullptr,
           winrt::Microsoft::ReactNative::FocusNavigationDirection::None,
