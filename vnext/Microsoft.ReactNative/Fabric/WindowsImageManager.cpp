@@ -8,6 +8,7 @@
 #include <CppRuntimeOptions.h>
 #include <Fabric/Composition/AnimatedImage.h>
 #include <Fabric/Composition/CompositionContextHelper.h>
+#include <Fabric/Composition/ImageOrientation.h>
 #include <Fabric/Composition/ImageResponseImage.h>
 #include <Fabric/Composition/UriImageManager.h>
 #include <Networking/NetworkPropertyIds.h>
@@ -102,7 +103,10 @@ wicBitmapSourceFromStream(const winrt::Windows::Storage::Streams::IRandomAccessS
   try {
     winrt::com_ptr<IWICBitmapFrameDecode> decodedFrame;
     winrt::check_hresult(result.decoder->GetFrame(0, decodedFrame.put()));
-    return {decodedFrame, result.imagingFactory, nullptr};
+    // Upright, so Image.getSize reports the size the image is drawn at. Only the size is read here.
+    auto source = OrientedBitmapSource(
+        result.imagingFactory.get(), decodedFrame.get(), ImageOrientation(decodedFrame.get()));
+    return {source, result.imagingFactory, nullptr};
   } catch (winrt::hresult_error const &ex) {
     auto errorInfo = std::make_shared<facebook::react::ImageErrorInfo>();
     errorInfo->error = ::Microsoft::ReactNative::FormatHResultError(winrt::hresult_error(ex));
@@ -357,7 +361,14 @@ ImageResponseOrImageErrorInfo StreamImageResponse::ResolveImage() {
     winrt::com_ptr<IWICBitmapSource> bitmapSource = converter;
     UINT width = 0, height = 0;
     winrt::check_hresult(decodedFrame->GetSize(&width, &height));
-    if (auto size = ::Microsoft::ReactNative::downscaledImageSize(width, height, m_displayPixelSize)) {
+    // Scaled while still stored sideways (cheaper than turning the full image), against the view
+    // turned the same way.
+    const auto orientation = ::Microsoft::ReactNative::ImageOrientation(decodedFrame.get());
+    auto storedDisplaySize = m_displayPixelSize;
+    if (::Microsoft::ReactNative::ImageOrientationSwapsSize(orientation)) {
+      std::swap(storedDisplaySize.Width, storedDisplaySize.Height);
+    }
+    if (auto size = ::Microsoft::ReactNative::downscaledImageSize(width, height, storedDisplaySize)) {
       winrt::com_ptr<IWICBitmapScaler> scaler;
       winrt::check_hresult(imagingFactory->CreateBitmapScaler(scaler.put()));
       winrt::check_hresult(
@@ -369,6 +380,16 @@ ImageResponseOrImageErrorInfo StreamImageResponse::ResolveImage() {
         std::make_shared<winrt::Microsoft::ReactNative::Composition::implementation::ImageResponseImage>();
     winrt::check_hresult(imagingFactory->CreateBitmapFromSource(
         bitmapSource.get(), WICBitmapCacheOnLoad, imageOrError.image->m_wicbmp.put()));
+
+    // Turned upright from the bitmap in memory: a flip-rotator reads a pixel at a time.
+    if (orientation != 1) {
+      auto upright = ::Microsoft::ReactNative::OrientedBitmapSource(
+          imagingFactory.get(), imageOrError.image->m_wicbmp.get(), orientation);
+      winrt::com_ptr<IWICBitmap> uprightBitmap;
+      winrt::check_hresult(
+          imagingFactory->CreateBitmapFromSource(upright.get(), WICBitmapCacheOnLoad, uprightBitmap.put()));
+      imageOrError.image->m_wicbmp = uprightBitmap;
+    }
   } catch (winrt::hresult_error const &ex) {
     imageOrError.errorInfo = std::make_shared<facebook::react::ImageErrorInfo>();
     imageOrError.errorInfo->error = ::Microsoft::ReactNative::FormatHResultError(winrt::hresult_error(ex));
