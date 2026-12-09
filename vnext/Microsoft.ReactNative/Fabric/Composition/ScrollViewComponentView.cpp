@@ -30,6 +30,20 @@ namespace winrt::Microsoft::ReactNative::Composition::implementation {
 
 constexpr float c_scrollerLineDelta = 16.0f;
 
+// One mouse-wheel line, in DIPs. With the Windows default of three lines per notch a notch scrolls 100 DIPs, as in
+// Chromium-based browsers.
+constexpr float c_wheelLineDelta = 100.0f / 3.0f;
+
+// Lines per notch (characters for a horizontal wheel) from the user's mouse settings, read per event so a settings
+// change applies at once. 0 means the user turned wheel scrolling off; -1 means one page per notch.
+static float wheelLinesPerNotch(bool horizontal) noexcept {
+  UINT lines = 3;
+  if (!SystemParametersInfoW(horizontal ? SPI_GETWHEELSCROLLCHARS : SPI_GETWHEELSCROLLLINES, 0, &lines, 0)) {
+    lines = 3;
+  }
+  return lines == WHEEL_PAGESCROLL ? -1.0f : static_cast<float>(lines);
+}
+
 enum class ScrollbarHitRegion : int {
   Unknown = -1,
   ArrowFirst = 0,

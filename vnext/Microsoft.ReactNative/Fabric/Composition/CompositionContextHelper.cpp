@@ -1144,36 +1144,56 @@ struct CompScrollerVisual : winrt::implements<
     return positionAnimation;
   }
 
+  // Relative scrolls (mouse wheel, arrow and page keys) settle in a fixed, short time instead of 5 ms per pixel,
+  // which made one wheel notch glide for most of a second. The target keeps accumulating while an earlier step is
+  // still animating, so quick notches speed the scroll up rather than stretching it out.
+  static constexpr int64_t s_scrollByDurationMs{200};
+
+  typename TTypeRedirects::CompositionAnimation GetScrollByAnimation(float x, float y) noexcept {
+    auto compositor = m_visual.Compositor();
+    auto positionAnimation = compositor.CreateVector3KeyFrameAnimation();
+    // Decelerating curve: each step starts at full speed, so the content moves on the same frame as the input.
+    positionAnimation.InsertKeyFrame(
+        1.0f, {x, y, 0.0f}, compositor.CreateCubicBezierEasingFunction({0.0f, 0.0f}, {0.2f, 1.0f}));
+    positionAnimation.Duration(std::chrono::milliseconds(s_scrollByDurationMs));
+    return positionAnimation;
+  }
+
   void ScrollBy(winrt::Windows::Foundation::Numerics::float3 const &offset, bool animate) noexcept {
+    if (!animate && !m_custom) {
+      m_interactionTracker.TryUpdatePositionBy(offset);
+      return;
+    }
+
     auto restingPosition = m_inertia ? m_interactionTracker.NaturalRestingPosition() : m_interactionTracker.Position();
     if (m_custom) {
+      // An animation is still running: continue from where it ends, not from where it is now.
       restingPosition = m_targetPosition;
     }
+    auto maxPosition = m_interactionTracker.MaxPosition();
+    m_targetPosition = {
+        std::clamp(restingPosition.x + offset.x, 0.0f, maxPosition.x),
+        std::clamp(restingPosition.y + offset.y, 0.0f, maxPosition.y),
+        std::clamp(restingPosition.z + offset.z, 0.0f, maxPosition.z)};
     if (animate) {
-      auto maxPosition = m_interactionTracker.MaxPosition();
       m_custom = true;
-      m_targetPosition = {
-          std::clamp(restingPosition.x + offset.x, 0.0f, maxPosition.x),
-          std::clamp(restingPosition.y + offset.y, 0.0f, maxPosition.y),
-          std::clamp(restingPosition.z + offset.z, 0.0f, maxPosition.z)};
-
-      auto kfa = GetPositionAnimation(m_targetPosition.x, m_targetPosition.y);
-      m_interactionTracker.TryUpdatePositionWithAnimation(kfa);
+      m_interactionTracker.TryUpdatePositionWithAnimation(GetScrollByAnimation(m_targetPosition.x, m_targetPosition.y));
     } else {
-      m_interactionTracker.TryUpdatePositionBy(offset);
+      m_interactionTracker.TryUpdatePosition(m_targetPosition);
     }
   };
 
   void TryUpdatePosition(winrt::Windows::Foundation::Numerics::float3 const &position, bool animate) noexcept {
     auto maxPosition = m_interactionTracker.MaxPosition();
+    // Record the target so a wheel step during this scroll continues from it, not from a stale earlier target.
+    m_targetPosition = {
+        std::min(maxPosition.x, position.x), std::min(maxPosition.y, position.y), std::min(maxPosition.z, position.z)};
     if (animate) {
-      auto kfa = GetPositionAnimation(std::min(maxPosition.x, position.x), std::min(maxPosition.y, position.y));
+      m_custom = true;
+      auto kfa = GetPositionAnimation(m_targetPosition.x, m_targetPosition.y);
       m_interactionTracker.TryUpdatePositionWithAnimation(kfa);
     } else {
-      m_interactionTracker.TryUpdatePosition(
-          {std::min(maxPosition.x, position.x),
-           std::min(maxPosition.y, position.y),
-           std::min(maxPosition.z, position.z)});
+      m_interactionTracker.TryUpdatePosition(m_targetPosition);
     }
   }
 
