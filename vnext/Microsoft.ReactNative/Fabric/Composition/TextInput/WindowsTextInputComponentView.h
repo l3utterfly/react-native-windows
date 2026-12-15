@@ -125,7 +125,9 @@ struct WindowsTextInputComponentView
 
   void updateAutoCorrect(bool value) noexcept;
   void updateSpellCheck(bool value) noexcept;
-  void ShowContextMenu(const winrt::Windows::Foundation::Point &position) noexcept;
+  // [Layla] textPosition: the character under the pointer, or the caret (atCaret) from the keyboard.
+  void ShowContextMenu(const winrt::Windows::Foundation::Point &position, LONG textPosition, bool atCaret) noexcept;
+  void RecheckSpelling() noexcept;
   void calculateContentVerticalOffset() noexcept;
 
   winrt::Windows::UI::Composition::CompositionSurfaceBrush m_brush{nullptr};

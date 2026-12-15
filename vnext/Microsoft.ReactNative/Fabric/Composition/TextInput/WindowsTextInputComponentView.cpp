@@ -13,6 +13,7 @@
 #include <react/renderer/components/textinput/TextInputState.h>
 #include <react/renderer/graphics/HostPlatformColor.h>
 #include <react/renderer/textlayoutmanager/WindowsTextLayoutManager.h>
+#include <spellcheck.h>
 #include <tom.h>
 #include <unicode.h>
 #include <winrt/Microsoft.UI.Input.h>
@@ -20,6 +21,7 @@
 #include <winrt/Windows.UI.h>
 #include <algorithm>
 #include <mutex>
+#include <optional>
 #include <tuple>
 #include "../Composition.Input.h"
 #include "../CompositionHelpers.h"
@@ -612,6 +614,164 @@ struct CompTextHost : public winrt::implements<CompTextHost, ITextHost> {
   WindowsTextInputComponentView *m_outer;
 };
 
+// [Layla] Spelling suggestions for the context menu. RichEdit's IMF_SPELLCHECKING only draws the red
+// underline: suggestions are left to the host. RichEdit checks with the Windows Spell Checking API, so
+// asking the same API about the same text gives the errors and suggestions that match the underline.
+namespace {
+
+constexpr int kMaxSpellingSuggestions = 5;
+
+struct SpellingIssue {
+  LONG start{0};
+  LONG end{0};
+  std::wstring word;
+  // A repeated word ("the the"): the fix is deleting it, along with the space before it.
+  bool repeatedWord{false};
+  std::vector<std::wstring> suggestions;
+  winrt::com_ptr<ISpellChecker> checker;
+};
+
+std::wstring LocaleNameOf(LCID lcid) {
+  wchar_t name[LOCALE_NAME_MAX_LENGTH]{};
+  if (lcid && LCIDToLocaleName(lcid, name, LOCALE_NAME_MAX_LENGTH, 0) > 0)
+    return name;
+  return {};
+}
+
+// A checker for the language RichEdit checks this text in: the text's own language (set from the keyboard
+// as it was typed), else the current keyboard's, else the user's locale.
+winrt::com_ptr<ISpellChecker> SpellCheckerAt(ITextServices2 *services, LONG cp) noexcept {
+  winrt::com_ptr<ISpellCheckerFactory> factory;
+  if (FAILED(
+          CoCreateInstance(__uuidof(SpellCheckerFactory), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.put()))))
+    return nullptr;
+
+  std::vector<std::wstring> languages;
+  winrt::com_ptr<ITextDocument> document;
+  if (SUCCEEDED(services->QueryInterface(IID_PPV_ARGS(document.put())))) {
+    winrt::com_ptr<ITextRange> range;
+    winrt::com_ptr<ITextFont> font;
+    long language = 0;
+    if (SUCCEEDED(document->Range(cp, cp, range.put())) && SUCCEEDED(range->GetFont(font.put())) &&
+        SUCCEEDED(font->GetLanguageID(&language)) && language > 0)
+      languages.push_back(LocaleNameOf(static_cast<LCID>(language)));
+  }
+  auto keyboard = static_cast<LANGID>(reinterpret_cast<UINT_PTR>(GetKeyboardLayout(0)) & 0xFFFF);
+  languages.push_back(LocaleNameOf(MAKELCID(keyboard, SORT_DEFAULT)));
+  wchar_t user[LOCALE_NAME_MAX_LENGTH]{};
+  if (GetUserDefaultLocaleName(user, LOCALE_NAME_MAX_LENGTH) > 0)
+    languages.push_back(user);
+  languages.push_back(L"en-US");
+
+  for (const auto &language : languages) {
+    BOOL supported = FALSE;
+    if (language.empty() || FAILED(factory->IsSupported(language.c_str(), &supported)) || !supported)
+      continue;
+    winrt::com_ptr<ISpellChecker> checker;
+    if (SUCCEEDED(factory->CreateSpellChecker(language.c_str(), checker.put())))
+      return checker;
+  }
+  return nullptr;
+}
+
+// The spelling error at character position cp, if there is one. From the keyboard cp is the caret, which
+// also counts when it sits just after the word.
+std::optional<SpellingIssue> SpellingIssueAt(ITextServices2 *services, LONG cp, bool atCaret) noexcept {
+  LRESULT length = 0;
+  GETTEXTLENGTHEX gtl{GTL_NUMCHARS | GTL_PRECISE, 1200};
+  if (FAILED(services->TxSendMessage(EM_GETTEXTLENGTHEX, reinterpret_cast<WPARAM>(&gtl), 0, &length)) || length <= 0)
+    return std::nullopt;
+  // GT_DEFAULT keeps RichEdit's '\r' paragraph marks, so string offsets are character positions.
+  std::wstring text(static_cast<size_t>(length) + 1, L'\0');
+  GETTEXTEX gt{};
+  gt.cb = static_cast<DWORD>(text.size() * sizeof(wchar_t));
+  gt.flags = GT_DEFAULT;
+  gt.codepage = 1200;
+  LRESULT copied = 0;
+  if (FAILED(services->TxSendMessage(
+          EM_GETTEXTEX, reinterpret_cast<WPARAM>(&gt), reinterpret_cast<LPARAM>(text.data()), &copied)))
+    return std::nullopt;
+  text.resize(static_cast<size_t>(copied));
+  auto at = static_cast<size_t>(std::clamp<LONG>(cp, 0, static_cast<LONG>(text.size())));
+
+  // Only the paragraph around cp: words never span paragraphs, and a long input stays cheap to check.
+  constexpr wchar_t kBreaks[] = L"\r\n\v";
+  size_t lineStart = 0;
+  if (at > 0) {
+    auto previous = text.find_last_of(kBreaks, at - 1);
+    lineStart = previous == std::wstring::npos ? 0 : previous + 1;
+  }
+  auto lineEnd = text.find_first_of(kBreaks, lineStart);
+  if (lineEnd == std::wstring::npos)
+    lineEnd = text.size();
+  if (lineEnd <= lineStart)
+    return std::nullopt;
+  std::wstring line = text.substr(lineStart, lineEnd - lineStart);
+
+  auto checker = SpellCheckerAt(services, static_cast<LONG>(at));
+  winrt::com_ptr<IEnumSpellingError> errors;
+  if (!checker || FAILED(checker->Check(line.c_str(), errors.put())))
+    return std::nullopt;
+
+  std::optional<SpellingIssue> match;
+  CORRECTIVE_ACTION matchAction = CORRECTIVE_ACTION_NONE;
+  winrt::com_ptr<ISpellingError> error;
+  while (errors->Next(error.put()) == S_OK) {
+    ULONG start = 0;
+    ULONG count = 0;
+    CORRECTIVE_ACTION action = CORRECTIVE_ACTION_NONE;
+    if (SUCCEEDED(error->get_StartIndex(&start)) && SUCCEEDED(error->get_Length(&count)) &&
+        SUCCEEDED(error->get_CorrectiveAction(&action)) && action != CORRECTIVE_ACTION_NONE && count > 0) {
+      size_t begin = lineStart + start;
+      size_t end = begin + count;
+      bool inside = begin <= at && at < end;
+      if (inside || (atCaret && at == end && !match)) {
+        SpellingIssue issue;
+        issue.start = static_cast<LONG>(begin);
+        issue.end = static_cast<LONG>(end);
+        issue.word = text.substr(begin, count);
+        if (action == CORRECTIVE_ACTION_REPLACE) {
+          LPWSTR replacement = nullptr;
+          if (SUCCEEDED(error->get_Replacement(&replacement)) && replacement) {
+            issue.suggestions.emplace_back(replacement);
+          }
+          CoTaskMemFree(replacement);
+        }
+        match = std::move(issue);
+        matchAction = action;
+        if (inside) {
+          error = nullptr;
+          break;
+        }
+      }
+    }
+    error = nullptr;
+  }
+  if (!match)
+    return std::nullopt;
+
+  if (matchAction == CORRECTIVE_ACTION_DELETE) {
+    match->repeatedWord = true;
+    while (match->start > static_cast<LONG>(lineStart) &&
+           (text[match->start - 1] == L' ' || text[match->start - 1] == L'\t'))
+      match->start--;
+  } else if (matchAction == CORRECTIVE_ACTION_GET_SUGGESTIONS) {
+    winrt::com_ptr<IEnumString> suggestions;
+    if (SUCCEEDED(checker->Suggest(match->word.c_str(), suggestions.put())) && suggestions) {
+      LPOLESTR suggestion = nullptr;
+      while (static_cast<int>(match->suggestions.size()) < kMaxSpellingSuggestions &&
+             suggestions->Next(1, &suggestion, nullptr) == S_OK) {
+        match->suggestions.emplace_back(suggestion);
+        CoTaskMemFree(suggestion);
+      }
+    }
+  }
+  match->checker = std::move(checker);
+  return match;
+}
+
+} // namespace
+
 int WINAPI
 AutoCorrectOffCallback(LANGID langid, const WCHAR *pszBefore, WCHAR *pszAfter, LONG cchAfter, LONG *pcchReplaced) {
   wcsncpy_s(pszAfter, cchAfter, pszBefore, _TRUNCATE);
@@ -920,7 +1080,11 @@ void WindowsTextInputComponentView::OnPointerReleased(
   if (m_textServices && msg) {
     // Show context menu on right button release (standard Windows behavior)
     if (msg == WM_RBUTTONUP && !windowsTextInputProps().contextMenuHidden) {
-      ShowContextMenu(LocalToScreen(position));
+      // [Layla] The character under the pointer, in the same client coordinates as the mouse messages.
+      POINTL ptText{ptContainer.x, ptContainer.y};
+      LRESULT cp = 0;
+      m_textServices->TxSendMessage(EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&ptText), &cp);
+      ShowContextMenu(LocalToScreen(position), static_cast<LONG>(cp), false);
       args.Handled(true);
     } else if (msg == WM_RBUTTONUP) {
       // Context menu is hidden - don't mark as handled, let app add custom behavior
@@ -2157,13 +2321,33 @@ void WindowsTextInputComponentView::OnContextMenuKey(
     auto screenPt = LocalToScreen(winrt::Windows::Foundation::Point{
         static_cast<float>(m_caretPosition.x) / m_layoutMetrics.pointScaleFactor,
         static_cast<float>(m_caretPosition.y) / m_layoutMetrics.pointScaleFactor});
-    ShowContextMenu(screenPt);
+    CHARRANGE selection{};
+    LRESULT res;
+    m_textServices->TxSendMessage(EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection), &res);
+    ShowContextMenu(screenPt, selection.cpMin, true);
     args.Handled(true);
   }
   // If contextMenuHidden, don't mark as handled - let app handle it
 }
 
-void WindowsTextInputComponentView::ShowContextMenu(const winrt::Windows::Foundation::Point &position) noexcept {
+// [Layla] RichEdit checks with its own spell checker. A word added to the dictionary reaches it once the
+// spelling service's change notification has been pumped; switching checking off and on then makes RichEdit
+// check the text again, so the underline goes without waiting for an edit.
+void WindowsTextInputComponentView::RecheckSpelling() noexcept {
+  if (!m_textServices)
+    return;
+  LRESULT options = 0;
+  if (FAILED(m_textServices->TxSendMessage(EM_GETLANGOPTIONS, 0, 0, &options)) || !(options & IMF_SPELLCHECKING))
+    return;
+  LRESULT lresult;
+  m_textServices->TxSendMessage(EM_SETLANGOPTIONS, IMF_SPELLCHECKING, options & ~IMF_SPELLCHECKING, &lresult);
+  m_textServices->TxSendMessage(EM_SETLANGOPTIONS, IMF_SPELLCHECKING, options, &lresult);
+}
+
+void WindowsTextInputComponentView::ShowContextMenu(
+    const winrt::Windows::Foundation::Point &position,
+    LONG textPosition,
+    bool atCaret) noexcept {
   HMENU menu = CreatePopupMenu();
   if (!menu)
     return;
@@ -2176,6 +2360,31 @@ void WindowsTextInputComponentView::ShowContextMenu(const winrt::Windows::Founda
   bool isEmpty = GetTextFromRichEdit().empty();
   bool isReadOnly = windowsTextInputProps().editable == false;
   bool canPaste = !isReadOnly && IsClipboardFormatAvailable(CF_UNICODETEXT);
+
+  // [Layla] Spelling suggestions for the misspelled word under the pointer (or at the caret), above the
+  // edit commands, as in other Windows text boxes.
+  constexpr int kAddToDictionary = 5;
+  constexpr int kDeleteRepeatedWord = 6;
+  constexpr int kFirstSuggestion = 100;
+  const auto &props = windowsTextInputProps();
+  std::optional<SpellingIssue> spelling;
+  if (!isReadOnly && !props.secureTextEntry && (props.spellCheck || props.autoCorrect)) {
+    spelling = SpellingIssueAt(m_textServices.get(), textPosition, atCaret);
+  }
+  if (spelling) {
+    if (spelling->repeatedWord) {
+      AppendMenuW(menu, MF_STRING, kDeleteRepeatedWord, L"Delete Repeated Word");
+    } else if (spelling->suggestions.empty()) {
+      AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"No Spelling Suggestions");
+    }
+    for (size_t i = 0; i < spelling->suggestions.size(); i++) {
+      AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(kFirstSuggestion + i), spelling->suggestions[i].c_str());
+    }
+    if (!spelling->repeatedWord) {
+      AppendMenuW(menu, MF_STRING, kAddToDictionary, L"Add to Dictionary");
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  }
 
   AppendMenuW(menu, MF_STRING | (hasSelection && !isReadOnly ? 0 : MF_GRAYED), 1, L"Cut");
   AppendMenuW(menu, MF_STRING | (hasSelection ? 0 : MF_GRAYED), 2, L"Copy");
@@ -2203,6 +2412,22 @@ void WindowsTextInputComponentView::ShowContextMenu(const winrt::Windows::Founda
     OnTextUpdated();
   } else if (cmd == 4) { // Select All
     m_textServices->TxSendMessage(EM_SETSEL, 0, -1, &res);
+  } else if (
+      spelling &&
+      (cmd == kDeleteRepeatedWord ||
+       (cmd >= kFirstSuggestion && cmd < kFirstSuggestion + static_cast<int>(spelling->suggestions.size())))) {
+    // One undoable replacement, like typing over the selected word.
+    std::wstring replacement =
+        cmd == kDeleteRepeatedWord ? std::wstring{} : spelling->suggestions[cmd - kFirstSuggestion];
+    m_textServices->TxSendMessage(EM_SETSEL, spelling->start, spelling->end, &res);
+    m_textServices->TxSendMessage(EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(replacement.c_str()), &res);
+    OnTextUpdated();
+  } else if (spelling && cmd == kAddToDictionary) {
+    spelling->checker->Add(spelling->word.c_str());
+    m_reactContext.UIDispatcher().Post([weak = get_weak()]() {
+      if (auto strong = weak.get())
+        strong->RecheckSpelling();
+    });
   }
 
   DestroyMenu(menu);
