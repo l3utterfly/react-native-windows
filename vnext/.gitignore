@@ -113,3 +113,5 @@ temp
 
 # Keep the template certificates
 !template/**/*.pfx
+# Written by layla/fill-generated.js
+/.layla-generated-files.json

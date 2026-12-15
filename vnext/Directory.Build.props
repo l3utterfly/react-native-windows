@@ -8,6 +8,13 @@
     <SolutionDir Condition="'$(SolutionDir)' == '' OR '$(SolutionDir)' == '*Undefined*'">$(MSBuildThisFileDirectory)</SolutionDir>
 
     <!-- This property can be used to affect project builds in-repo (as opposed to by customers) -->
+    <!--
+      [Layla] An app that installs vnext/ from source (Layla's file: dependency) consumes it like the
+      npm package: no SourceLink, no in-repo NuGet lock files. src-win/ is there, so the line below
+      cannot tell; the manifest layla/fill-generated.js writes when it fills vnext/ in can. It sits in
+      vnext/ because the app reaches this folder through node_modules, where ..\ is not this repo.
+    -->
+    <BuildingInRnwRepo Condition="'$(BuildingInRnwRepo)' == '' AND Exists('$(MSBuildThisFileDirectory).layla-generated-files.json')">false</BuildingInRnwRepo>
     <BuildingInRnwRepo Condition="'$(BuildingInRnwRepo)' == '' AND Exists('$(MSBuildThisFileDirectory)\src-win')">true</BuildingInRnwRepo>
 
     <!-- This property sets the CscTask to print the full path of the csharp file on errors and warnings rather than just the filename. -->
